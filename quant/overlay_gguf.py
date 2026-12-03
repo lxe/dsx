@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""overlay_gguf.py OUT BASE.gguf REPO LAYERS TENSORS [--name NAME] [--check UPSTREAM]
+"""overlay_gguf.py OUT BASE.gguf REPO LAYERS TENSORS [--name NAME] [--check UPSTREAM] [--lora DIR]
 A dsx overlay: a GGUF of the dense matrices a fine-tune or weight edit of DeepSeek-V4.1-Flash changed, quantized the
 way BASE stores them (Q8_0), for `dsx-server --overlay OUT` over BASE (core/src/gguf.rs Gguf::overlay).
 
@@ -11,7 +11,11 @@ edits only the matrices that write the residual stream.
 
 --check UPSTREAM quantizes the same tensors from UPSTREAM (the checkpoint BASE was made from) and requires them to
 match BASE byte for byte: proof that this quantizer is the one BASE used, so the overlay differs from BASE only
-where REPO does. HF_TOKEN or ~/.cache/huggingface/token is sent when present (gated repos)."""
+where REPO does.
+
+--lora DIR merges a LoRA into the matrices before quantizing: W + scale (A B)^T per layer and site. DIR is a
+Looped-DeepSeek-V4.1 adapter (loop.json, core/ and coda/adapter.safetensors; core/src/looped.rs), whose LoRA run
+once over the core and coda layers is all of its measured gain (docs/looped.md). HF_TOKEN or ~/.cache/huggingface/token is sent when present (gated repos)."""
 import json, os, re, struct, sys, time, urllib.request
 import numpy as np
 
@@ -91,6 +95,46 @@ def q8_0(x):
     return blk.tobytes()
 
 
+def safetensors(path):
+    """name -> f32 array of an F32 safetensors file"""
+    with open(path, 'rb') as f:
+        n = struct.unpack('<Q', f.read(8))[0]
+        h = json.loads(f.read(n))
+        data = f.read()
+    out = {}
+    for k, t in h.items():
+        if k == '__metadata__': continue
+        assert t['dtype'] == 'F32', (k, t['dtype'])
+        a, b = t['data_offsets']
+        out[k] = np.frombuffer(data[a:b], np.float32).reshape(t['shape'])
+    return out
+
+
+class LoopLora:
+    """the core + coda LoRA of a loop adapter: delta(L, hf_name) -> f32 [out, in] or None"""
+    SITES = {'attn.wq_a': 'attn.linears.wq_a', 'attn.wkv': 'attn.linears.wkv', 'attn.wq_b': 'attn.linears.wq_b',
+             'attn.wo_b': 'attn.linears.wo_b', 'ffn.shared_experts.w1': 'ffn.shared_experts.w1',
+             'ffn.shared_experts.w3': 'ffn.shared_experts.w3', 'ffn.shared_experts.w2': 'ffn.shared_experts.w2'}
+
+    def __init__(s, d):
+        meta = json.load(open(os.path.join(d, 'loop.json')))
+        s.scale = np.float32(meta['lora_scale'])
+        s.t = {**safetensors(os.path.join(d, 'core/adapter.safetensors')), **safetensors(os.path.join(d, 'coda/adapter.safetensors'))}
+
+    def ab(s, L, site):
+        k = f'blocks.{L}.{site}'
+        return (s.t[k + '.lora_a'], s.t[k + '.lora_b']) if k + '.lora_a' in s.t else None
+
+    def delta(s, L, t):
+        if t == 'attn.wo_a':
+            # grouped: group g maps input slice g to output rows g * out .. (g + 1) * out
+            g = [s.ab(L, f'attn.linears.wo_a.g{i}') for i in range(8)]
+            if g[0] is None: return None
+            return np.concatenate([s.scale * (a @ b).T for a, b in g], 0)
+        ab = s.ab(L, s.SITES[t])
+        return None if ab is None else s.scale * (ab[0] @ ab[1]).T
+
+
 def base_tensor(path, name):
     """bytes of one tensor of a single-file GGUF"""
     with open(path, 'rb') as f:
@@ -131,7 +175,8 @@ def base_tensor(path, name):
 def main():
     a = sys.argv[1:]
     opt = lambda k: (a.pop(a.index(k) + 1), a.remove(k))[0] if k in a else None
-    name, check = opt('--name'), opt('--check')
+    name, check, lora = opt('--name'), opt('--check'), opt('--lora')
+    lora = LoopLora(lora) if lora else None
     out, base, repo, layers, tens = a
     lo, hi = map(int, layers.split('-'))
     hf = tens.split(',')
@@ -149,6 +194,12 @@ def main():
     for L in range(lo, hi + 1):
         for t in hf:
             x = dequant(r, f'layers.{L}.{t}')
+            if lora:
+                dl = lora.delta(L, t)
+                if dl is not None:
+                    assert dl.shape == x.shape, (L, t, dl.shape, x.shape)
+                    print(f'layers.{L}.{t}: LoRA |delta| / |W| = {np.linalg.norm(dl) / np.linalg.norm(x):.4f}', flush=True)
+                    x = x + dl
             gname = f'blk.{L}.{HF_TO_GGUF[t]}.weight'
             dims, old = base_tensor(base, gname)
             assert dims == [x.shape[1], x.shape[0]], (gname, dims, x.shape)
@@ -158,6 +209,7 @@ def main():
     kv = [('general.architecture', 'deepseek41'), ('general.type', 'adapter'), ('general.name', name or f'{repo.split("/")[-1]} overlay'),
           ('dsx.overlay.source', f'https://huggingface.co/{repo}')]
     if bname: kv.append(('dsx.overlay.base', bname))
+    if lora: kv.append(('dsx.overlay.lora', os.path.abspath(sys.argv[sys.argv.index('--lora') + 1])))
     s = lambda x: struct.pack('<Q', len(x.encode())) + x.encode()
     hdr = bytearray(b'GGUF' + struct.pack('<IQQ', 3, len(tensors), len(kv)))
     for k, v in kv: hdr += s(k) + struct.pack('<I', 8) + s(v)
