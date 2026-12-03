@@ -138,6 +138,27 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         spec: usize,
     },
+    /// `eval` on the CPU reference (ref_step), teacher-forced over the first STEPS positions of each sequence: the
+    /// quality check for reference-only features (the DSX_LOOP loop adapter). Prints KL, top-1 and NLL every 32 steps.
+    RefEval {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        engram: Option<PathBuf>,
+        #[arg(long)]
+        eval: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seqs: usize,
+        #[arg(long, default_value_t = 1024)]
+        len: usize,
+        #[arg(long, default_value_t = 256)]
+        topk: usize,
+        #[arg(long, default_value_t = 128)]
+        steps: usize,
+        /// write each scored position's (nll, kl, top1) as f64 LE triples here, for paired comparisons
+        #[arg(long)]
+        per_pos: Option<PathBuf>,
+    },
     /// Quality on a held-out set against teacher top-k log-probs (Lucebox's 1017 eval: 8 x 1024 tokens, top-256):
     /// KL(teacher || model) over the teacher's top-k, top-1 agreement, perplexity.
     #[cfg(feature = "cuda")]
@@ -891,6 +912,44 @@ fn main() -> Result<()> {
                 let same = out.iter().zip(&out2).take_while(|(a, b)| a == b).count();
                 println!("token-by-token generated: {out2:?}\nidentical prefix: {same}/{n}");
             }
+        }
+        Cmd::RefEval { model, engram, eval, seqs, len, topk, steps, per_pos } => {
+            let rd = |f: &str| std::fs::read(eval.join(f));
+            let toks: Vec<u32> = rd("heldout.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32).collect();
+            let tidx: Vec<i32> = rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+            let tlp: Vec<f32> = rd("teacher_lp.f32")?.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let m = load(&model, engram.as_deref())?;
+            let (mut nll, mut kl, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize);
+            let mut rows: Vec<u8> = vec![];
+            let t0 = Instant::now();
+            for sq in 0..seqs {
+                let seq = &toks[sq * len..(sq + 1) * len];
+                let mut st = RefState::new(&m);
+                for p in 0..steps.min(len - 1) {
+                    let l = m.ref_step(&mut st, seq[p])?;
+                    let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let lse = mx + l.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
+                    let lq = |i: usize| l[i] as f64 - lse;
+                    let row = sq * (len - 1) + p;
+                    let (ti, tl) = (&tidx[row * topk..(row + 1) * topk], &tlp[row * topk..(row + 1) * topk]);
+                    let n1 = -lq(seq[p + 1] as usize);
+                    let k1 = ti.iter().zip(tl).map(|(&i, &lt)| (lt as f64).exp() * (lt as f64 - lq(i as usize))).sum::<f64>();
+                    let am = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
+                    let a1 = (am as i32 == ti[0]) as usize;
+                    rows.extend([n1, k1, a1 as f64].iter().flat_map(|v| v.to_le_bytes()));
+                    nll += n1;
+                    kl += k1;
+                    agree += a1;
+                    cnt += 1;
+                    if cnt % 32 == 0 {
+                        eprintln!("seq {sq} pos {p}: kl {:.4} top1 {:.4} nll {:.4} ({:.1} s/token)", kl / cnt as f64, agree as f64 / cnt as f64, nll / cnt as f64, t0.elapsed().as_secs_f64() / cnt as f64);
+                    }
+                }
+            }
+            if let Some(f) = per_pos {
+                std::fs::write(f, rows)?;
+            }
+            println!("{{\"tokens\": {cnt}, \"nll\": {:.6}, \"ppl\": {:.4}, \"kl_top{topk}\": {:.6}, \"top1_agree\": {:.6}, \"s_per_token\": {:.2}}}", nll / cnt as f64, (nll / cnt as f64).exp(), kl / cnt as f64, agree as f64 / cnt as f64, t0.elapsed().as_secs_f64() / cnt as f64);
         }
         #[cfg(feature = "cuda")]
         Cmd::Eval { model, engram, eval, seqs, len, topk, gpu0_gb, gpu1_gb, arena_gb, rank, decode, from } => {

@@ -6,6 +6,7 @@
 
 use crate::formats::{dequant_row, dequant_row_scaled};
 use crate::gguf::{GType, Gguf, TensorInfo};
+use crate::looped::LayerLora;
 use crate::numerics::*;
 use crate::safetensors::SafeTensors;
 use anyhow::{Context, Result, bail};
@@ -801,6 +802,8 @@ pub struct RefState {
     pub routes: Vec<Vec<Vec<u16>>>,
     /// DSpark input of the newest token: mean over hc copies of the stream entering each target layer
     pub main_hidden: Vec<f32>,
+    /// looped core (crate::looped): the window rings of passes 1.., [pass - 1][layer - core start]
+    loop_windows: Vec<Vec<Vec<Vec<f32>>>>,
 }
 
 impl RefState {
@@ -829,6 +832,7 @@ impl RefState {
             candidates: vec![],
             routes: vec![],
             main_hidden: vec![],
+            loop_windows: vec![],
         }
     }
 }
@@ -991,19 +995,28 @@ impl Model {
         Ok(())
     }
 
-    fn attention(&self, st: &mut RefState, l: &Layer, x: &[f32]) -> Vec<f32> {
+    fn attention(&self, st: &mut RefState, l: &Layer, x: &[f32], lora: Option<&LayerLora>) -> Vec<f32> {
         let c = &self.cfg;
         let t = st.pos;
         let (hd, rd, nh) = (c.head_dim, c.rope_dim, c.n_heads);
         let rope = if l.ratio > 0 { &self.ropes.1 } else { &self.ropes.0 };
         let mut qr = lin(self, &l.q_a, x);
+        if let Some(lo) = lora {
+            lo.wq_a.add(x, lo.scale, &mut qr);
+        }
         rmsnorm_inplace(&mut qr, &l.q_a_norm, c.eps);
         round_bf16_slice(&mut qr);
         let mut q = lin(self, &l.q_b, &qr);
+        if let Some(lo) = lora {
+            lo.wq_b.add(&qr, lo.scale, &mut q);
+        }
         for h in 0..nh {
             rope.apply(&mut q[h * hd + hd - rd..(h + 1) * hd], t, false);
         }
         let mut kv = lin(self, &l.kv, x);
+        if let Some(lo) = lora {
+            lo.wkv.add(x, lo.scale, &mut kv);
+        }
         rmsnorm_inplace(&mut kv, &l.kv_norm, c.eps);
         rope.apply(&mut kv[hd - rd..], t, false);
         fake_fp8(&mut kv, 32);
@@ -1103,13 +1116,25 @@ impl Model {
         let mut r = vec![0f32; c.o_groups * c.o_lora];
         for gi in 0..c.o_groups {
             let og = &mut o[gi * gsz..(gi + 1) * gsz];
+            let mut dl = vec![0f32; c.o_lora];
+            if let Some(lo) = lora {
+                lo.wo_a[gi].add(og, lo.scale, &mut dl);
+            }
             fake_fp8(og, 32);
             let wa = l.o_a.sub(gi * c.o_lora, c.o_lora);
             assert_eq!(wa.cols, gsz);
-            matvec(&wa, og, &mut r[gi * c.o_lora..(gi + 1) * c.o_lora]);
+            let rg = &mut r[gi * c.o_lora..(gi + 1) * c.o_lora];
+            matvec(&wa, og, rg);
+            if lora.is_some() {
+                rg.iter_mut().zip(&dl).for_each(|(a, b)| *a += b);
+            }
         }
         round_bf16_slice(&mut r);
-        lin(self, &l.o_b, &r)
+        let mut out = lin(self, &l.o_b, &r);
+        if let Some(lo) = lora {
+            lo.wo_b.add(&r, lo.scale, &mut out);
+        }
+        out
     }
 
     fn indexer(&self, st: &mut RefState, l: &Layer, x: &[f32], qr: &[f32], latent: Option<&[f32]>, offset: i32) -> Vec<i32> {
@@ -1179,7 +1204,7 @@ impl Model {
         idx.iter().map(|&i| if i < compress_len && score[i] > f32::NEG_INFINITY { i as i32 + offset } else { -1 }).collect()
     }
 
-    fn moe(&self, l: &Layer, x: &[f32], route_log: &mut Vec<u16>) -> Vec<f32> {
+    fn moe(&self, l: &Layer, x: &[f32], route_log: &mut Vec<u16>, lora: Option<&LayerLora>) -> Vec<f32> {
         let c = &self.cfg;
         let d = c.dim;
         let scores: Vec<f32> = (0..c.n_experts).map(|e| softplus(dot(&l.gate_w[e * d..(e + 1) * d], x)).sqrt()).collect();
@@ -1197,10 +1222,14 @@ impl Model {
         // routed experts of a rotated layer are stored as W R: feed them R x and R h
         let rot = c.expert_rot.get(l.id).copied().unwrap_or(false);
         let xr: Vec<f32> = if rot { let mut v = x.to_vec(); crate::numerics::fwht_blocks(&mut v); v } else { vec![] };
-        let mut run = |ex: (&Mat, &Mat, &Mat), wt: f32, routed: bool| {
+        let mut run = |ex: (&Mat, &Mat, &Mat), wt: f32, routed: bool, lora: Option<&LayerLora>| {
             let xin: &[f32] = if routed && rot { &xr } else { x };
-            let g = lin(self, ex.0, xin);
-            let u = lin(self, ex.1, xin);
+            let mut g = lin(self, ex.0, xin);
+            let mut u = lin(self, ex.1, xin);
+            if let Some(lo) = lora {
+                lo.w1.add(xin, lo.scale, &mut g);
+                lo.w3.add(xin, lo.scale, &mut u);
+            }
             let lim = c.swiglu_limit;
             let mut hmid: Vec<f32> = g
                 .iter()
@@ -1210,21 +1239,60 @@ impl Model {
             if routed && rot {
                 crate::numerics::fwht_blocks(&mut hmid);
             }
-            let o = lin(self, ex.2, &hmid);
+            let mut o = lin(self, ex.2, &hmid);
+            if let Some(lo) = lora {
+                lo.w2.add(&hmid, lo.scale, &mut o);
+            }
             for i in 0..d {
                 y[i] += o[i];
             }
         };
         for &e in sel {
             let ex = &l.experts[e];
-            run((&ex.gate, &ex.up, &ex.down), scores[e] / wsum * c.route_scale, true);
+            run((&ex.gate, &ex.up, &ex.down), scores[e] / wsum * c.route_scale, true, None);
         }
-        run((&l.sh_gate, &l.sh_up, &l.sh_down), 1.0, false);
+        run((&l.sh_gate, &l.sh_up, &l.sh_down), 1.0, false, lora);
         round_bf16_slice(&mut y);
         y
     }
 
-    /// Feed one token, return the logits for the next one.
+    /// One layer of the reference forward: attention and FFN halves on `st.h`; returns the FFN pre-mix the next
+    /// layer's attention input is taken with.
+    fn ref_layer(&self, st: &mut RefState, l: &Layer, pre_mix: &[f32], lora: Option<&LayerLora>, routes: Option<&mut Vec<Vec<u16>>>) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let d = c.dim;
+        if l.engram_kv.is_some() {
+            self.engram(st, l)?;
+        }
+        if c.dspark_targets.contains(&l.id) {
+            for i in 0..d {
+                let v: f32 = (0..c.hc).map(|k| st.h[k * d + i]).sum::<f32>() / c.hc as f32;
+                st.main_hidden.push(round_bf16(v));
+            }
+        }
+        let res = st.h.clone();
+        let (a_pre, a_post, a_comb) = hc_mixes(c, &st.h, &l.hc_attn_fn, &l.hc_attn_scale, &l.hc_attn_base);
+        let mut x = hc_pre(c, &st.h, pre_mix);
+        rmsnorm_inplace(&mut x, &l.attn_norm, c.eps);
+        round_bf16_slice(&mut x);
+        let a = self.attention(st, l, &x, lora);
+        st.h = hc_post(c, &a, &res, &a_post, &a_comb);
+        let res = st.h.clone();
+        let (f_pre, f_post, f_comb) = hc_mixes(c, &st.h, &l.hc_ffn_fn, &l.hc_ffn_scale, &l.hc_ffn_base);
+        let mut x = hc_pre(c, &st.h, &a_pre);
+        rmsnorm_inplace(&mut x, &l.ffn_norm, c.eps);
+        round_bf16_slice(&mut x);
+        let mut rl = vec![];
+        let f = self.moe(l, &x, &mut rl, lora);
+        if let Some(r) = routes {
+            r.push(rl);
+        }
+        st.h = hc_post(c, &f, &res, &f_post, &f_comb);
+        Ok(f_pre)
+    }
+
+    /// Feed one token, return the logits for the next one. With a loop adapter (`DSX_LOOP`, crate::looped) the core
+    /// layers run once per pass; routes and dumps record pass 0.
     pub fn ref_step(&self, st: &mut RefState, token: u32) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let d = c.dim;
@@ -1236,34 +1304,54 @@ impl Model {
         pre_mix[0] = 1.0;
         let mut routes = vec![];
         st.main_hidden.clear();
-        for l in &self.layers {
-            if l.engram_kv.is_some() {
-                self.engram(st, l)?;
+        let lp = crate::looped::Loop::get().filter(|lp| lp.passes > 1);
+        let (core0, core1) = lp.map(|lp| lp.core).unwrap_or((usize::MAX, usize::MAX));
+        let mut li = 0;
+        while li < self.layers.len() {
+            let l = &self.layers[li];
+            if li != core0 {
+                pre_mix = self.ref_layer(st, l, &pre_mix, lp.and_then(|lp| lp.lora(li, 0)), Some(&mut routes))?;
+                dump("ref", st.pos, l.id, &st.h);
+                li += 1;
+                continue;
             }
-            if c.dspark_targets.contains(&l.id) {
-                for i in 0..d {
-                    let v: f32 = (0..c.hc).map(|k| st.h[k * d + i]).sum::<f32>() / c.hc as f32;
-                    st.main_hidden.push(round_bf16(v));
+            // the looped core: pass 0 is stock; pass p >= 1 enters through the workspace entry with the anchor's
+            // pre-mix, uses its own window rings and the core LoRA
+            let lp = lp.unwrap();
+            let (anchor, anchor_pre) = (st.h.clone(), pre_mix.clone());
+            let (topk, cand) = (st.topk.clone(), st.candidates.clone());
+            if st.loop_windows.len() < lp.passes - 1 {
+                let ring = vec![vec![0f32; c.head_dim]; c.window];
+                st.loop_windows.resize(lp.passes - 1, vec![ring; core1 - core0]);
+            }
+            let (mut s_prev, mut s_cur) = (vec![], vec![]);
+            for p in 0..lp.passes {
+                pre_mix = anchor_pre.clone();
+                if p > 0 {
+                    st.h = lp.entry(p, &anchor, &s_cur, c.hc, d);
+                    st.topk = topk.clone();
+                    st.candidates = cand.clone();
                 }
+                for lj in core0..core1 {
+                    let l = &self.layers[lj];
+                    if p > 0 {
+                        std::mem::swap(&mut st.layers[lj].window, &mut st.loop_windows[p - 1][lj - core0]);
+                    }
+                    let r = self.ref_layer(st, l, &pre_mix, lp.lora(lj, p), if p == 0 { Some(&mut routes) } else { None });
+                    if p > 0 {
+                        std::mem::swap(&mut st.layers[lj].window, &mut st.loop_windows[p - 1][lj - core0]);
+                    }
+                    pre_mix = r?;
+                    if p == 0 {
+                        dump("ref", st.pos, l.id, &st.h);
+                    }
+                }
+                s_prev = std::mem::replace(&mut s_cur, st.h.clone());
             }
-            let res = st.h.clone();
-            let (a_pre, a_post, a_comb) = hc_mixes(c, &st.h, &l.hc_attn_fn, &l.hc_attn_scale, &l.hc_attn_base);
-            let mut x = hc_pre(c, &st.h, &pre_mix);
-            rmsnorm_inplace(&mut x, &l.attn_norm, c.eps);
-            round_bf16_slice(&mut x);
-            let a = self.attention(st, l, &x);
-            st.h = hc_post(c, &a, &res, &a_post, &a_comb);
-            let res = st.h.clone();
-            let (f_pre, f_post, f_comb) = hc_mixes(c, &st.h, &l.hc_ffn_fn, &l.hc_ffn_scale, &l.hc_ffn_base);
-            let mut x = hc_pre(c, &st.h, &a_pre);
-            rmsnorm_inplace(&mut x, &l.ffn_norm, c.eps);
-            round_bf16_slice(&mut x);
-            let mut rl = vec![];
-            let f = self.moe(l, &x, &mut rl);
-            routes.push(rl);
-            st.h = hc_post(c, &f, &res, &f_post, &f_comb);
-            pre_mix = f_pre;
-            dump("ref", st.pos, l.id, &st.h);
+            if lp.cd_omega != 0.0 {
+                st.h = lp.loop_cd(&s_cur, &s_prev, c.hc, d);
+            }
+            li = core1;
         }
         let mut x = hc_pre(c, &st.h, &pre_mix);
         rmsnorm_inplace(&mut x, &self.out_norm, c.eps);
