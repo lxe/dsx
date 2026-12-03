@@ -154,10 +154,11 @@ impl GpuLoop {
         Ok(gl)
     }
 
-    /// the LoRA of layer `li` on pass `p`, if it has one
+    /// the LoRA of layer `li` on pass `p`, if it has one (a zeroed adapter has none: its layers keep the fused paths)
     pub fn lora(&self, li: usize, p: usize) -> Option<LoraPtrs> {
         self.lp.lora(li, p)?;
-        if (self.lp.core.0..self.lp.core.1).contains(&li) { self.core.get(&li).copied() } else { self.coda.get(&li).copied() }
+        let l = if (self.lp.core.0..self.lp.core.1).contains(&li) { self.core.get(&li) } else { self.coda.get(&li) };
+        l.copied().filter(|l| l.scale != 0.0)
     }
 
     /// index into `rings` of layer `li`'s ring on pass `p` (None: the layer's own ring)
@@ -190,7 +191,7 @@ impl GpuLoop {
 
     /// the index of the first visit of pass 1 (the loop's prefill rows are sized from it)
     pub fn first_entry_visit(&self) -> usize {
-        self.lp.core.0 + (self.lp.core.1 - self.lp.core.0)
+        self.visits.iter().position(|&v| v == (self.lp.core.0, 1)).expect("a pass 1")
     }
 }
 

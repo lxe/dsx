@@ -634,7 +634,7 @@ impl<'m> GpuModel<'m> {
         let visits = crate::looped::Loop::visits(lp, c.n_layers);
         if let Some(l) = lp {
             anyhow::ensure!(draft == 0, "--loop and DSpark (--dspark) together are not supported");
-            let first = l.core.0 + (l.core.1 - l.core.0);
+            let first = visits.iter().position(|&v| v == (l.core.0, 1)).expect("a pass 1");
             let rows = if pl.prefill_chunk > 0 { pl.prefill_chunk.min((visits.len() - first) * c.window).max(crate::handoff::MAXT) } else { 1 };
             gm.lp = Some(looped::GpuLoop::new(&gm.g, l, c, rows)?);
             let cone = gm.cone();

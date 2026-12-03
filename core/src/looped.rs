@@ -93,6 +93,9 @@ pub struct Loop {
     pub core_lora: HashMap<usize, LayerLora>,
     pub coda_lora: HashMap<usize, LayerLora>,
     pub cd_omega: f32,
+    /// DSX_LOOP_FOLD=1: skip the core's stock pass 0 (anchor-only entries never read it), so the core runs `passes - 1`
+    /// times, each with the LoRA
+    pub fold: bool,
     /// what was loaded, for logs and cache keys: dir, passes and the options
     pub ident: String,
 }
@@ -130,7 +133,10 @@ fn rms(x: &[f32]) -> f32 {
 }
 
 impl Loop {
-    pub fn load(dir: &Path, passes: usize, anchor_only: bool, zero: bool, cd_omega: f32) -> Result<Loop> {
+    pub fn load(dir: &Path, passes: usize, anchor_only: bool, zero: bool, cd_omega: f32, fold: bool) -> Result<Loop> {
+        ensure!(!fold || cd_omega == 0.0, "DSX_LOOP_FOLD and LoopCD: LoopCD needs the pass before the last");
+        // a folded loop drops pass 0, whose output only the state half of the entry reads
+        let anchor_only = anchor_only || fold;
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("loop.json")).context("loop.json")?)?;
         let core = (meta["core"][0].as_u64().context("core")? as usize, meta["core"][1].as_u64().context("core")? as usize);
         let trained_passes = meta["passes"].as_u64().context("passes")? as usize;
@@ -166,12 +172,12 @@ impl Loop {
             dir.display(),
             core.0,
             core.1,
-            if anchor_only { ", anchor only" } else if zero { ", ZEROED" } else { "" },
+            if fold { ", folded (anchor only, no stock pass)" } else if anchor_only { ", anchor only" } else if zero { ", ZEROED" } else { "" },
             if cd_omega != 0.0 { format!(", LoopCD {cd_omega}") } else { String::new() }
         );
         ensure!(passes >= 1, "loop passes: {passes}");
-        let ident = format!("{} x{passes}{}{}{}", dir.display(), if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
-        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, ident })
+        let ident = format!("{} x{passes}{}{}{}{}", dir.display(), if fold { " fold" } else { "" }, if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
+        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, fold, ident })
     }
 
     /// Set the process-wide loop (the `--loop` flag), before anything calls `get`. The DSX_LOOP_* options still apply.
@@ -180,19 +186,20 @@ impl Loop {
         let cd = env("DSX_LOOP_CD").map(|v| v.parse()).transpose()?.unwrap_or(0.0);
         let anchor_only = env("DSX_LOOP_ANCHOR_ONLY").is_some_and(|v| v == "1");
         let zero = env("DSX_LOOP_ZERO").is_some_and(|v| v == "1");
-        let l = Loop::load(dir, passes, anchor_only, zero, cd)?;
+        let fold = env("DSX_LOOP_FOLD").is_some_and(|v| v == "1");
+        let l = Loop::load(dir, passes, anchor_only, zero, cd, fold)?;
         ensure!(LOOP.set(Some(l)).is_ok(), "the loop adapter was already set");
         Ok(LOOP.get().unwrap().as_ref().unwrap())
     }
 
     /// The layer visits of one token, (layer, pass): layers before the core once, the core `passes` times, then the
-    /// coda. Without a loop (or one pass) every layer once, in order.
+    /// coda (folded: passes 1.. only). Without a loop (or one pass) every layer once, in order.
     pub fn visits(lp: Option<&Loop>, n_layers: usize) -> Vec<(usize, usize)> {
         match lp.filter(|l| l.passes > 1) {
             None => (0..n_layers).map(|l| (l, 0)).collect(),
             Some(l) => (0..l.core.0)
                 .map(|i| (i, 0))
-                .chain((0..l.passes).flat_map(|p| (l.core.0..l.core.1).map(move |i| (i, p))))
+                .chain((l.fold as usize..l.passes).flat_map(|p| (l.core.0..l.core.1).map(move |i| (i, p))))
                 .chain((l.core.1..n_layers).map(|i| (i, 0)))
                 .collect(),
         }
@@ -207,7 +214,8 @@ impl Loop {
             let cd = env("DSX_LOOP_CD").map(|v| v.parse().expect("DSX_LOOP_CD")).unwrap_or(0.0);
             let anchor_only = env("DSX_LOOP_ANCHOR_ONLY").is_some_and(|v| v == "1");
             let zero = env("DSX_LOOP_ZERO").is_some_and(|v| v == "1");
-            Some(Loop::load(Path::new(&dir), passes, anchor_only, zero, cd).expect("DSX_LOOP adapter"))
+            let fold = env("DSX_LOOP_FOLD").is_some_and(|v| v == "1");
+            Some(Loop::load(Path::new(&dir), passes, anchor_only, zero, cd, fold).expect("DSX_LOOP adapter"))
         })
         .as_ref()
     }

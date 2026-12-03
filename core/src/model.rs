@@ -1324,10 +1324,11 @@ impl Model {
                 st.loop_windows.resize(lp.passes - 1, vec![ring; core1 - core0]);
             }
             let (mut s_prev, mut s_cur) = (vec![], vec![]);
-            for p in 0..lp.passes {
+            for p in lp.fold as usize..lp.passes {
                 pre_mix = anchor_pre.clone();
                 if p > 0 {
-                    st.h = lp.entry(p, &anchor, &s_cur, c.hc, d);
+                    // folded: no pass 0 output, and the anchor-only entry does not read it
+                    st.h = lp.entry(p, &anchor, if s_cur.is_empty() { &anchor } else { &s_cur }, c.hc, d);
                     st.topk = topk.clone();
                     st.candidates = cand.clone();
                 }
