@@ -121,6 +121,10 @@ The overlay is 2.75 GB and contains 128 Q8_0 matrices. The LoRA changes each mat
 size of a Q8_0 step. The measurements above show that this rounding keeps the full gain at stock speed and stock
 residency: NLL −0.073 at fixed placement and −0.069 with the serving settings.
 
+A built copy is on Hugging Face:
+[lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-looped-lora-overlay](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-looped-lora-overlay)
+(2.75 GB). It needs no `--loop` support, only `--overlay`.
+
 ## Caveats
 
 The results above are likelihood measurements on 2,046 tokens of web text against DeepSeek's FP8 outputs. They do not

@@ -31,6 +31,16 @@ weights.
 Download: [lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-uncensored-overlay](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-uncensored-overlay)
 (1.54 GB). Based on dealignai's release; the refusal removal is their work.
 
+## Looped-DeepSeek LoRA overlay
+
+The rank-16 LoRA of [sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+merged into the 8 dense matrices it targets in layers 24–39 (128 Q8_0 tensors). It lowers NLL on held-out web text by
+about 0.07 nats at stock speed; [looped.md](looped.md) has the measurements and shows why the adapter's loop is not
+needed.
+
+Download: [lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-looped-lora-overlay](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16-looped-lora-overlay)
+(2.75 GB). The training is Jason Titus's work (MIT).
+
 ## Making one
 
 `quant/overlay_gguf.py` reads only the named tensors from a Hugging Face checkpoint in DeepSeek's FP8 layout, by
