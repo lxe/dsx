@@ -69,21 +69,30 @@ jobs:
 
   # Hosted runners have no GPU, so the CUDA kernels can only be compiled here, not executed.
   # Still catches broken kernels (nvcc), cudarc API drift and the `required-features = ["cuda"]` bins.
-  # CUDA 13.x is needed for sm_120 (RTX 5090); the action installs only nvcc + cudart headers.
+  # CUDA 13.x is needed for sm_120 (RTX 5090); only nvcc + cudart headers are installed.
   cuda-compile:
     name: compile CUDA feature (nvcc, no GPU)
-    # Stays on GitHub's Ubuntu runner: Jimver/cuda-toolkit adds NVIDIA's Ubuntu apt repository, which Orble's Debian
-    # runner image can't use.
+    # Stays on GitHub's Ubuntu runner: NVIDIA's apt repository is per Ubuntu release, which Orble's Debian runner
+    # image can't use.
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      # the release the reference machines build with; NVIDIA's ubuntu2604 repository starts at 13.3
+      CUDA_VERSION: '13.5'
     steps:
       - uses: actions/checkout@v7
-      - name: install CUDA toolkit (nvcc + headers)
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '13.2.0'
-          method: 'network'
-          sub-packages: '["nvcc","cudart-dev"]'
+      - name: install CUDA toolkit (nvcc + headers) from NVIDIA's apt repository
+        run: |
+          . /etc/os-release
+          repo="ubuntu${VERSION_ID//./}"
+          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/$repo/x86_64/cuda-keyring_1.1-1_all.deb"
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          v="${CUDA_VERSION/./-}"
+          sudo apt-get install -y -q --no-install-recommends "cuda-nvcc-$v" "cuda-cudart-dev-$v"
+          echo "/usr/local/cuda-$CUDA_VERSION/bin" >> "$GITHUB_PATH"
+          echo "NVCC=/usr/local/cuda-$CUDA_VERSION/bin/nvcc" >> "$GITHUB_ENV"
+          "/usr/local/cuda-$CUDA_VERSION/bin/nvcc" --version | tail -1
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
