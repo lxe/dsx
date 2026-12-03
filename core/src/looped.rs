@@ -137,6 +137,10 @@ impl Loop {
         ensure!(!fold || cd_omega == 0.0, "DSX_LOOP_FOLD and LoopCD: LoopCD needs the pass before the last");
         // a folded loop drops pass 0, whose output only the state half of the entry reads
         let anchor_only = anchor_only || fold;
+        // DSX_LOOP_ABLATE=core,coda,entry: switch parts of the adapter off (attribution experiments)
+        let ablate = std::env::var("DSX_LOOP_ABLATE").unwrap_or_default();
+        let off = |part: &str| ablate.split(',').any(|p| p.trim() == part);
+        ensure!(ablate.split(',').map(str::trim).all(|p| p.is_empty() || ["core", "coda", "entry"].contains(&p)), "DSX_LOOP_ABLATE={ablate}: parts are core, coda, entry");
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("loop.json")).context("loop.json")?)?;
         let core = (meta["core"][0].as_u64().context("core")? as usize, meta["core"][1].as_u64().context("core")? as usize);
         let trained_passes = meta["passes"].as_u64().context("passes")? as usize;
@@ -158,15 +162,15 @@ impl Loop {
             } else {
                 gs
             };
-            let (gs, gm) = if zero { (vec![0f32; gs.len()], vec![0f32; gm.len()]) } else { (gs, gm) };
+            let (gs, gm) = if zero || off("entry") { (vec![0f32; gs.len()], vec![0f32; gm.len()]) } else { (gs, gm) };
             entries.push(Entry { gs, gm, a, b, rank });
         }
         let cst = SafeTensors::open_file(&dir.join("core/adapter.safetensors"))?;
         let scale = if zero { 0.0 } else { scale };
-        let core_lora = (core.0..core.1).map(|l| Ok((l, layer_lora(&cst, l, scale)?))).collect::<Result<_>>()?;
+        let core_lora = (core.0..core.1).map(|l| Ok((l, layer_lora(&cst, l, if off("core") { 0.0 } else { scale })?))).collect::<Result<_>>()?;
         let dst = SafeTensors::open_file(&dir.join("coda/adapter.safetensors"))?;
         let coda: Vec<usize> = meta["coda"].as_array().context("coda")?.iter().map(|v| v.as_u64().unwrap() as usize).collect();
-        let coda_lora = coda.iter().map(|&l| Ok((l, layer_lora(&dst, l, scale)?))).collect::<Result<_>>()?;
+        let coda_lora = coda.iter().map(|&l| Ok((l, layer_lora(&dst, l, if off("coda") { 0.0 } else { scale })?))).collect::<Result<_>>()?;
         eprintln!(
             "loop adapter {}: layers {}..{} x {passes} passes (trained {trained_passes}), coda {coda:?}, LoRA scale {scale}{}{}",
             dir.display(),
@@ -176,7 +180,7 @@ impl Loop {
             if cd_omega != 0.0 { format!(", LoopCD {cd_omega}") } else { String::new() }
         );
         ensure!(passes >= 1, "loop passes: {passes}");
-        let ident = format!("{} x{passes}{}{}{}{}", dir.display(), if fold { " fold" } else { "" }, if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
+        let ident = format!("{} x{passes}{}{}{}{}{}", dir.display(), if ablate.is_empty() { String::new() } else { format!(" ablate:{ablate}") }, if fold { " fold" } else { "" }, if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
         Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, fold, ident })
     }
 
