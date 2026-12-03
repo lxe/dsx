@@ -111,6 +111,13 @@ struct Cli {
     /// from the shipped ranking; tiering itself needs no option (docs/tiering.md)
     #[arg(long)]
     tier_reset: bool,
+    /// the loop adapter (Looped-DeepSeek-V4.1-Flash: loop.json, entry.safetensors, lora.safetensors): runs the core
+    /// layers --loop-passes times per token, about 25% slower decode. Off by default; same as DSX_LOOP.
+    #[arg(long = "loop", value_name = "DIR")]
+    loop_dir: Option<std::path::PathBuf>,
+    /// core passes with --loop (the adapter trains 2-3; 1 is the stock model)
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    loop_passes: usize,
 }
 
 #[tokio::main]
@@ -119,6 +126,10 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let mut cli = Cli::parse();
+    if let Some(dir) = &cli.loop_dir {
+        let l = dsx::looped::Loop::configure(dir, cli.loop_passes)?;
+        tracing::info!("loop adapter: {}", l.ident);
+    }
     if cli.tier_reset {
         dsx::tier::request_reset();
     }

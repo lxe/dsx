@@ -323,7 +323,8 @@ impl PrefillBufs {
     fn tmp_ptr(&self) -> u64 { self.tmp.as_ref().map_or(self.q.ptr, |b| b.ptr) }
     fn tmp_bytes(&self) -> usize { self.tmp.as_ref().map_or(self.q.bytes, |b| b.bytes) }
 
-    pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize) -> Result<PrefillBufs> {
+    /// `cone`: the decoder rows the final chunk holds (`GpuModel::cone`)
+    pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, cone: usize) -> Result<PrefillBufs> {
         let c = &m.cfg;
         let tmax = tmax.max(1);
         let f = |n: usize| g.alloc(n * 4);
@@ -360,7 +361,7 @@ impl PrefillBufs {
             ns: g.alloc(tmax * 4)?,
             compidx: g.alloc(tmax * c.idx_topk * 4)?,
             keep: g.alloc(SUB * nb)?,
-            keep_tail: g.alloc((c.n_layers - 1 - c.cand_layer) * c.window * nb)?,
+            keep_tail: g.alloc(cone * nb)?,
             // Engram/router scratch is dead before attention Q is projected.
             tmp: if reuse { None } else { Some(f(tmax * 25600.max(c.n_experts))?) },
             gx16: g.alloc(tmax * c.dim * 2)?,
@@ -598,7 +599,7 @@ impl GpuModel<'_> {
         self.g.bind();
         let r = self.prefill_pass(pb, tokens, true, true);
         self.verify_t = 0;
-        self.seq_base += self.m.cfg.n_layers as u32;
+        self.seq_base += self.n_visits() as u32;
         Ok(r?.unwrap())
     }
 
@@ -719,16 +720,31 @@ impl GpuModel<'_> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hc, w) = (c.dim, c.hc, c.window);
-        // decoder layer L recomputes the last (n_layers - L) * W tokens: exactly the cone the final token and the
-        // decode windows depend on (each layer's window reaches one window further back than the next layer's)
-        for li in 0..c.n_layers {
+        // decoder visit V recomputes the last (visits - V) * W tokens: exactly the cone the final token and the
+        // decode windows depend on (each visit's window reaches one window further back than the next one's; with the
+        // loop adapter the core layers are visited once per pass)
+        let nv = self.n_visits();
+        let rows_at = |vi: usize, li: usize| if li <= c.cand_layer || all_logits { tn } else { tn.min((nv - vi) * w) };
+        for vi in 0..nv {
+            let (li, pass) = self.visit(vi);
             let enc = li <= c.cand_layer; // layers 0..=20 see every token
             if !enc && !last {
                 break;
             }
             // eval (logits at every position) needs the decoder on every row
-            let n = if enc || all_logits { tn } else { tn.min((c.n_layers - li) * w) };
+            let n = rows_at(vi, li);
             let r0 = tn - n;
+            self.cur_visit = vi;
+            self.cur_pass = pass;
+            self.cur_lora = self.lp.as_ref().and_then(|g| g.lora(li, pass));
+            if let Some(p) = self.lp.as_ref().and_then(|g| g.enters(vi)) {
+                let na = self.lp.as_ref().unwrap().na;
+                anyhow::ensure!(n <= na, "loop: pass {p} needs {n} rows, the anchor kept {na}");
+                self.loop_enter(p, pb.h.ptr + (r0 * hc * d * 4) as u64, pb.mix_f.ptr + (r0 * 24 * 4) as u64, n, na - n)?;
+                if p + 1 == self.lp.as_ref().unwrap().lp.passes {
+                    self.lp.as_mut().unwrap().np = n;
+                }
+            }
             if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
                 let tq = std::time::Instant::now();
                 // image rows pass through untouched (model.py: the gate is shut on image tokens)
@@ -773,7 +789,10 @@ impl GpuModel<'_> {
             self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             let tq = std::time::Instant::now();
-            self.prefill_attention(pb, li, r0, n, tn, p0)?;
+            self.loop_swap_ring(li, pass);
+            let r = self.prefill_attention(pb, li, r0, n, tn, p0);
+            self.loop_swap_ring(li, pass);
+            r?;
             if self.prof.is_some() {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill attention+indexer").or_default() += tq.elapsed().as_secs_f64();
@@ -791,7 +810,21 @@ impl GpuModel<'_> {
                 *self.prof.as_mut().unwrap().entry("prefill moe").or_default() += tq.elapsed().as_secs_f64();
             }
             self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(d as i32)])?;
+            if let Some(g) = self.lp.as_ref() {
+                if vi == g.anchor_visit() && last {
+                    // the rows the first later pass enters with (later passes use fewer)
+                    let v1 = g.first_entry_visit();
+                    let na = rows_at(v1, g.visits[v1].0);
+                    anyhow::ensure!(na <= g.rows, "loop: {na} rows past the anchor buffer ({}); a shorter evaluation or prefill chunk fits", g.rows);
+                    self.loop_anchor(pb.h.ptr + ((tn - na) * hc * d * 4) as u64, pb.mix_f.ptr + ((tn - na) * 24 * 4) as u64, na)?;
+                    self.lp.as_mut().unwrap().na = na;
+                } else if g.pass_end(vi) == Some(g.lp.passes - 1) && g.lp.cd_omega != 0.0 {
+                    let np = g.np;
+                    self.loop_cd(hrow(pb.h.ptr, hc * d), n, np - n)?;
+                }
+            }
         }
+        (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         Ok(())
     }
 
@@ -828,13 +861,23 @@ impl GpuModel<'_> {
         let x = rowp(pb.x.ptr, d, 4);
         let posr = rowp(pb.pos.ptr, 1, 4);
         let l = &self.layers[li];
+        let lora = self.cur_lora;
         self.gemm(pb, &l.q_a, x, pb.qr.ptr, n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wq_a, x, d, false, pb.qr.ptr, c.q_lora, n, super::looped::Z_WQA, lo.scale)?;
+        }
         self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
         if pb.tmp.is_some() {
             self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+            }
             self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
         }
         self.gemm(pb, &l.kv, x, pb.kv.ptr, n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wkv, x, d, false, pb.kv.ptr, hd, n, super::looped::Z_WKV, lo.scale)?;
+        }
         self.rms_rows(pb.kv.ptr, &l.kv_norm, pb.kv.ptr, hd, n, false)?;
         self.rope_rows(pb.kv.ptr, 1, hd, compressed, posr, n, false)?;
         self.fake_fp8(pb.kv.ptr, n * hd)?;
@@ -909,6 +952,9 @@ impl GpuModel<'_> {
         if pb.tmp.is_none() {
             let l = &self.layers[li];
             self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+            }
             self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
         }
         let _ = tn;
@@ -930,6 +976,9 @@ impl GpuModel<'_> {
             *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
         }
         self.rope_rows(pb.attn_out(), nh, hd, compressed, posr, n, true)?;
+        if let Some(lo) = &lora {
+            self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
+        }
         self.fake_fp8(pb.attn_out(), n * nh * hd)?;
         // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
         let gsz = nh * hd / c.o_groups;
@@ -938,8 +987,15 @@ impl GpuModel<'_> {
             self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
         }
         let nr = n * c.o_groups * c.o_lora;
+        if let Some(lo) = &lora {
+            self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
+        }
         self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
-        self.gemm(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)
+        self.gemm(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wo_b, pb.r.ptr, c.o_groups * c.o_lora, false, rowp(pb.a.ptr, d, 4), d, n, super::looped::Z_WOB, lo.scale)?;
+        }
+        Ok(())
     }
 
     /// q6-plane weights: rows [r0, r0 + rows) dequantized to f16, x packed from stride ldx, y with stride ldy
@@ -1002,7 +1058,7 @@ impl GpuModel<'_> {
         self.g.launch(self.k["scale_bf16"], (((n * nhh) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.iw.ptr), Arg::I((n * nhh) as i32), Arg::F(wscale)])?;
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
         let nbmax = self.max_ctx / c.cand_block + 1;
-        let cone = (c.n_layers - 1 - c.cand_layer) * c.window; // decoder queries whose candidate masks layer 20 keeps
+        let cone = self.cone(); // decoder queries whose candidate masks layer 20 keeps
         let tn_all = r0 + n; // chunk length (every pass ends at the chunk's last row)
         let keep0 = tn_all.saturating_sub(cone); // chunk row of keep_tail row 0
         let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
@@ -1220,6 +1276,11 @@ impl GpuModel<'_> {
         // shared expert over all rows -> out
         self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
         self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
+        let lora = self.cur_lora;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.w1, x, d, false, pb.gg.ptr, inter, n, super::looped::Z_W1, lo.scale)?;
+            self.lora_add(&lo.w3, x, d, false, pb.gu.ptr, inter, n, super::looped::Z_W3, lo.scale)?;
+        }
         self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
         let sd = &l.sh_down;
         if sd.q6.is_some() {
@@ -1237,6 +1298,9 @@ impl GpuModel<'_> {
             bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
         }
         self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, pb.out.ptr, n, inter, d, d)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.w2, pb.h16.ptr, inter, true, pb.out.ptr, d, n, super::looped::Z_W2, lo.scale)?;
+        }
         if self.skip_experts {
             // profiling only: shared expert alone
             let a = pb.a.ptr + (r0 * d * 4) as u64;

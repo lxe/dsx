@@ -9,6 +9,7 @@ use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
 mod dspark;
+mod looped;
 mod prefill;
 mod vision;
 pub use dspark::DsparkGpu;
@@ -260,6 +261,12 @@ pub struct GpuModel<'m> {
     spin_wait: bool,
     /// DSX_PROF=1: seconds per section (synchronizing after each), summed over steps
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
+    /// the loop adapter (`--loop`): its weights, rings and row buffers; None runs every layer once
+    lp: Option<looped::GpuLoop>,
+    /// the visit being enqueued: its index in the token's walk, its pass and its LoRA
+    cur_visit: usize,
+    cur_pass: usize,
+    cur_lora: Option<looped::LoraPtrs>,
 }
 
 /// A GPU besides the main one, holding routed experts only: decode experts through the exchange, its share of
@@ -336,6 +343,7 @@ pub const KERNELS: &[&str] = &[
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
+    "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
 ];
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -609,6 +617,10 @@ impl<'m> GpuModel<'m> {
             evprof: None,
             spin_wait: std::env::var_os("DSX_SPIN_WAIT").is_some(),
             prof: std::env::var_os("DSX_PROF").map(|_| Default::default()),
+            lp: None,
+            cur_visit: 0,
+            cur_pass: 0,
+            cur_lora: None,
         };
         let mut gm = gm;
         if m.engram.is_some() && std::env::var("DSX_ENGRAM_PERSIST").is_ok_and(|v| v == "1") {
@@ -616,8 +628,21 @@ impl<'m> GpuModel<'m> {
             gm.eng_gather = Some(crate::engram_gather::EngramGather::new(m, out, gm.prof.is_some())?);
             eprintln!("engram: rows gathered by persistent threads (layer 1's first)");
         }
-        // prefill buffers before the experts take the rest of VRAM
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx)?);
+        // the loop adapter's visits decide the prefill cone, so it comes first; its buffers, like prefill's, before the
+        // experts take the rest of VRAM
+        let lp = crate::looped::Loop::get().filter(|l| l.passes > 1);
+        let visits = crate::looped::Loop::visits(lp, c.n_layers);
+        if let Some(l) = lp {
+            anyhow::ensure!(draft == 0, "--loop and DSpark (--dspark) together are not supported");
+            let first = l.core.0 + (l.core.1 - l.core.0);
+            let rows = if pl.prefill_chunk > 0 { pl.prefill_chunk.min((visits.len() - first) * c.window).max(crate::handoff::MAXT) } else { 1 };
+            gm.lp = Some(looped::GpuLoop::new(&gm.g, l, c, rows)?);
+            let cone = gm.cone();
+            if pl.prefill_chunk > 0 && pl.prefill_chunk < cone {
+                eprintln!("loop: prompts longer than the prefill chunk ({}) need a chunk of at least {cone} tokens (--chunk)", pl.prefill_chunk);
+            }
+        }
+        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, gm.cone())?);
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
             free.saturating_sub((-pl.gpu0_gb * 1e9) as usize)
@@ -844,7 +869,7 @@ impl<'m> GpuModel<'m> {
             gm.arena = arena;
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
-            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena));
+            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect()));
             // tiering state is per process: only the first model's shape gets it (a second model, e.g. in a bench, runs without)
             let tier_ok = tier.is_some_and(|t| t.claim(c.n_layers, c.n_experts));
             if let (true, Some(tier), Some(path), Some((state, id, name))) = (tier_ok, tier, model_paths.first().cloned(), tier_state.clone()) {
@@ -967,6 +992,8 @@ impl<'m> GpuModel<'m> {
             gm.g.bind();
             gm.evprof = Some(Default::default());
         }
+        // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
+        anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
         Ok(gm)
     }
 
@@ -982,16 +1009,17 @@ impl<'m> GpuModel<'m> {
         let c = &self.m.cfg;
         for (i, a) in self.aux.iter().enumerate() {
             let (g1, s1) = (&a.g, &a.exp);
-            for li in 0..c.n_layers {
-                let seq = self.seq_base + li as u32 + 1;
+            for vi in 0..self.n_visits() {
+                let (li, pass) = self.visit(vi);
+                let seq = self.seq_base + vi as u32 + 1;
                 g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
-                let ev = |k: usize| if a.ev.is_empty() { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
+                let ev = |k: usize| if a.ev.is_empty() || pass > 0 { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
                 ev(0)?;
                 g1.htod(s1.sel.ptr, xch.sel(t * c.top_k))?;
                 g1.htod(s1.wts.ptr, xch.wts(t * c.top_k))?;
                 g1.htod(s1.x.ptr, xch.x(t))?;
                 ev(1)?;
-                let timed = if t == 1 && self.tier_sample == Some(li) { a.tev } else { None };
+                let timed = if t == 1 && pass == 0 && self.tier_sample == Some(li) { a.tev } else { None };
                 if let Some([e0, _]) = timed {
                     g1.record(e0, false)?;
                 }
@@ -1019,7 +1047,11 @@ impl<'m> GpuModel<'m> {
         let m = self.m;
         let c = &m.cfg;
         let d = c.dim;
-        let seq = self.seq_base + li as u32 + 1;
+        // the handoff counts visits (with the loop adapter the core layers come once per pass)
+        let vi = self.cur_visit;
+        let seq = self.seq_base + vi as u32 + 1;
+        let lora = self.cur_lora;
+        let sampled = self.cur_pass == 0 && self.tier_sample == Some(li);
         let l = &self.layers[li];
         self.ev(li, 1)?;
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
@@ -1053,7 +1085,7 @@ impl<'m> GpuModel<'m> {
         }
         // DSX_DEFER (decode): the CPU may still be reading the previous layer's picks and input; publishing overwrites them
         let deferred = crate::handoff::defer().is_some() && t == 1;
-        if deferred && li > 0 {
+        if deferred && vi > 0 {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
         if fused {
@@ -1061,7 +1093,7 @@ impl<'m> GpuModel<'m> {
         } else {
             self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
         }
-        let timed = if t == 1 && self.tier_sample == Some(li) { self.tev0 } else { None };
+        let timed = if t == 1 && sampled { self.tev0 } else { None };
         if let Some([a, _]) = timed {
             self.g.record(a, false)?;
         }
@@ -1079,31 +1111,42 @@ impl<'m> GpuModel<'m> {
         let l = &self.layers[li];
         // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
         let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
-        if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) {
+        if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
             let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
             self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
         } else {
             self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
             self.gemv_t(&l.sh_up, x, u_ptr, t)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
+                self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+            }
             self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
         }
-        self.gemv_t(&l.sh_down, hm, a, t)?;
+        self.gemv_t(&self.layers[li].sh_down, hm, a, t)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
+        }
         self.ev(li, 4)?;
         // tiering: in the sampled layer, time the main GPU's waits for the CPU's experts and then the aux GPUs'
-        let waits = if t == 1 && self.tier_sample == Some(li) { self.twait.clone() } else { None };
+        let waits = if t == 1 && sampled { self.twait.clone() } else { None };
         if let Some(w) = &waits {
             self.g.record(w[0], false)?;
         }
-        // the CPU's experts: this layer's (or, deferred, the previous layer's; the last layer waits for its own too)
-        let last = li + 1 == c.n_layers;
+        // the CPU's experts: this visit's (or, deferred, the previous visit's; the last visit, and with the loop adapter
+        // the anchor and the end of each pass, wait for their own too: the residual there must be complete)
+        let nv = self.n_visits();
+        let flush = |v: usize| v + 1 == nv || self.lp.as_ref().is_some_and(|g| g.flush(v));
+        let last = flush(vi);
+        let carried = vi > 0 && !flush(vi - 1);
         self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
         let mut cpu_mask = 1;
         // one token, deferred: the injection and the 16-byte post-weights copy go into the combine launch (combine_post)
         let fuse = deferred && self.combine_fused;
         let mut inj_off = -1i32;
         if deferred {
-            // deferred slots: even layers bit 1, odd layers bit 2
-            let slot = |l: usize| if l % 2 == 0 { 2 } else { 4 };
+            // deferred slots: even visits bit 1, odd visits bit 2
+            let slot = |v: usize| if v % 2 == 0 { 2 } else { 4 };
             // deferred experts enter the residual with their own layer's output weights (adding them to the next layer's
             // expert output instead mixes them with the wrong weights: KL 0.395 vs 0.383 at DSX_DEFER=3)
             let inject = true;
@@ -1111,26 +1154,26 @@ impl<'m> GpuModel<'m> {
                 // this layer's output weights (mix_f, from the par stream), for its own deferred experts next layer
                 self.hc_join_main()?;
                 if !fuse {
-                    self.g.dtod(self.dpost.ptr + ((li % 2) * 16) as u64, self.mix_f.ptr + 16, 16)?;
+                    self.g.dtod(self.dpost.ptr + ((vi % 2) * 16) as u64, self.mix_f.ptr + 16, 16)?;
                 }
             }
-            if li > 0 {
+            if carried {
                 self.flag_wait(d0 + crate::handoff::CPUD as u64, seq - 1)?;
                 if inject {
-                    let off = if (li - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
+                    let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
                     if fuse {
                         inj_off = off as i32;
                     } else {
                         self.hc_join_main()?;
-                        self.g.launch(self.k["hc_add_post"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.h.ptr), Arg::P(d0 + off as u64), Arg::P(self.dpost.ptr + (((li - 1) % 2) * 16) as u64), Arg::I(d as i32)])?;
+                        self.g.launch(self.k["hc_add_post"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.h.ptr), Arg::P(d0 + off as u64), Arg::P(self.dpost.ptr + (((vi - 1) % 2) * 16) as u64), Arg::I(d as i32)])?;
                     }
                 } else {
-                    cpu_mask |= slot(li - 1);
+                    cpu_mask |= slot(vi - 1);
                 }
             }
             if last {
                 self.flag_wait(d0 + crate::handoff::CPUD as u64, seq)?;
-                cpu_mask |= slot(li);
+                cpu_mask |= slot(vi);
             }
         }
         self.ev(li, 5)?;
@@ -1145,13 +1188,13 @@ impl<'m> GpuModel<'m> {
         }
         self.ev(li, 6)?;
         if fuse {
-            let prev = self.dpost.ptr + (((li + 1) % 2) * 16) as u64; // (li - 1) % 2, li > 0 when used
+            let prev = self.dpost.ptr + (((vi + 1) % 2) * 16) as u64; // (vi - 1) % 2, used only when carried
             self.g.launch(
                 self.k["combine_post"],
                 ((d as u32).div_ceil(256), 1, 1),
                 256,
                 0,
-                &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32), Arg::P(self.h.ptr), Arg::I(inj_off), Arg::P(prev), Arg::P(self.dpost.ptr + ((li % 2) * 16) as u64), Arg::P(self.mix_f.ptr), Arg::I(self.fuse4 as i32)],
+                &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32), Arg::P(self.h.ptr), Arg::I(inj_off), Arg::P(prev), Arg::P(self.dpost.ptr + ((vi % 2) * 16) as u64), Arg::P(self.mix_f.ptr), Arg::I(self.fuse4 as i32)],
             )?;
             // the layer's closing hc_post ran inside combine_post
             self.post_ffn_done = self.fuse4;
@@ -1563,7 +1606,7 @@ impl<'m> GpuModel<'m> {
         if self.spin_wait {
             // the CPU flag's spin records GPU-side handoff time per layer
             let d0 = self.xch_dev;
-            let diag = if addr == d0 + crate::handoff::CPU as u64 { d0 + (crate::handoff::DIAG + 16 * ((seq - 1) as usize % self.m.cfg.n_layers)) as u64 } else { 0 };
+            let diag = if addr == d0 + crate::handoff::CPU as u64 { d0 + (crate::handoff::DIAG + 16 * ((seq - 1) as usize % self.n_visits())) as u64 } else { 0 };
             self.g.launch(self.k["spin_wait"], (1, 1, 1), 1, 0, &[Arg::P(addr), Arg::I(seq as i32), Arg::P(diag)])
         } else {
             self.g.wait_value(addr, seq)
@@ -1900,7 +1943,14 @@ impl<'m> GpuModel<'m> {
         let ratio = m.layers[li].ratio;
         let compressed = ratio > 0;
         let l = &self.layers[li];
+        // the loop adapter's LoRA on this visit (wq_a, wkv, wq_b, wo_a, wo_b): the fused epilogues they would sit inside
+        // are skipped
+        let lora = self.cur_lora;
+        let d = c.dim;
         self.gemv(&l.q_a, self.x.ptr, self.qr.ptr)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wq_a, self.x.ptr, d, false, self.qr.ptr, c.q_lora, 1, looped::Z_WQA, lo.scale)?;
+        }
         self.rmsnorm(self.qr.ptr, &l.q_a_norm, self.qr.ptr, c.q_lora, true)?;
         // DSX_PAR_ATTN: the kv / compressor / indexer branch (inputs x and qr, needed first by sparse attention) runs on the
         // par stream while the main stream runs q_b; joined before sparse attention
@@ -1912,12 +1962,15 @@ impl<'m> GpuModel<'m> {
         let qb = &l.q_b;
         // off by default (DSX_QB_ROPE=1): on sm_86 its rotation differs from rope by 1 ulp in ~700 of 4096 values
         // (bench/qb_rope.cu on the 3090; exact on the 5090), and window 35's adapt-0 KL moved 0.160876 -> 0.170395
-        if self.qb_rope && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
+        if lora.is_none() && self.qb_rope && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
             let (wp, sp, _) = qb.ptrs(0);
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             self.g.launch(self.k["gemv_q8r1_rope"], ((qb.rows / 4) as u32, 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
         } else {
             self.gemv(&l.q_b, self.qr.ptr, self.q.ptr)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.wq_b, self.qr.ptr, c.q_lora, false, self.q.ptr, nh * hd, 1, looped::Z_WQB, lo.scale)?;
+            }
             self.rope(self.q.ptr, nh, hd, compressed, t, false)?;
         }
         self.ev(li, 11)?;
@@ -1927,6 +1980,9 @@ impl<'m> GpuModel<'m> {
         }
         let l = &self.layers[li];
         self.gemv(&l.kv, self.x.ptr, self.kvv.ptr)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wkv, self.x.ptr, d, false, self.kvv.ptr, hd, 1, looped::Z_WKV, lo.scale)?;
+        }
         let w = c.window;
         // rmsnorm + rope + fake FP8 + bf16 into the window slot, one launch
         let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
@@ -1982,7 +2038,7 @@ impl<'m> GpuModel<'m> {
         let l = &self.layers[li];
         let comp_ptr = if n_comp_rows > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
         // the merge, the inverse RoPE and fake FP8 in one launch (sparse_attn_merge_rf) when the shapes fit it
-        let fuse3 = self.fuse3 && hd == 512 && std::env::var_os("DSX_OLD_ATTN").is_none();
+        let fuse3 = self.fuse3 && hd == 512 && std::env::var_os("DSX_OLD_ATTN").is_none() && lora.is_none();
         if fuse3 {
             let s = (w + n_comp_rows).div_ceil(32);
             anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
@@ -1995,11 +2051,15 @@ impl<'m> GpuModel<'m> {
             self.sparse_attn_small(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, l.sinks.ptr, self.o.ptr)?;
             self.ev(li, 14)?;
             self.rope(self.o.ptr, nh, hd, compressed, t, true)?;
+            if let Some(lo) = &lora {
+                // wo_a's LoRA reads the attention output before its FP8 rounding (the adapter's grouped input)
+                self.lora_down(&lo.wo_a, self.o.ptr, nh * hd, false, 1, looped::Z_WOA)?;
+            }
             self.fake_fp8(self.o.ptr, nh * hd)?;
         }
         let gsz = nh * hd / c.o_groups;
         // wo_a's bf16 rounding inside the GEMV (gemv_q8g_bf) when it is the Q8_0 one
-        let rounded = l.o_a.q8r && self.fuse2;
+        let rounded = l.o_a.q8r && self.fuse2 && lora.is_none();
         if l.o_a.q8r {
             let (wp, sp, _) = l.o_a.ptrs(0);
             self.g.launch(self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }], (((c.o_groups * c.o_lora) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
@@ -2020,11 +2080,18 @@ impl<'m> GpuModel<'m> {
                 self.gemv_rows(&l.o_a, gi * c.o_lora, c.o_lora, self.o.ptr + (gi * gsz * 4) as u64, self.r.ptr + (gi * c.o_lora * 4) as u64)?;
             }
         }
+        if let Some(lo) = &lora {
+            self.lora_up(&lo.wo_a, self.r.ptr, c.o_groups * c.o_lora, 1, looped::Z_WOA, lo.scale)?;
+        }
         if !rounded {
             self.g.launch(self.k["round_bf16"], (((c.o_groups * c.o_lora) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32)])?;
         }
         // o_b with the attention half's hc_post in its epilogue (gemv_q8r1_post)
         let ob = &l.o_b;
+        if let Some(lo) = &lora {
+            self.gemv(&l.o_b, self.r.ptr, self.a.ptr)?;
+            return self.lora_add(&lo.wo_b, self.r.ptr, c.o_groups * c.o_lora, false, self.a.ptr, d, 1, looped::Z_WOB, lo.scale);
+        }
         if self.fuse4 && self.q8r1 && ob.ty == GType::Q8_0 && ob.q8r && !ob.act_fp8 && ob.rows >= 2048 && ob.rows == c.dim {
             let (wp, sp, _) = ob.ptrs(0);
             let (rows, cols) = (ob.rows, ob.cols);
@@ -2402,7 +2469,17 @@ impl<'m> GpuModel<'m> {
             }))
         };
         let mut tm = std::time::Instant::now();
-        for li in 0..c.n_layers {
+        // the token's walk: every layer once, or with the loop adapter the core once per pass
+        for vi in 0..self.n_visits() {
+            let (li, pass) = self.visit(vi);
+            self.cur_visit = vi;
+            self.cur_pass = pass;
+            self.cur_lora = self.lp.as_ref().and_then(|g| g.lora(li, pass));
+            if let Some(p) = self.lp.as_ref().and_then(|g| g.enters(vi)) {
+                // a later pass starts from the anchor and the previous pass's output (the workspace entry)
+                self.hc_join_main()?;
+                self.loop_enter(p, self.h.ptr, self.mix_f.ptr, 1, 0)?;
+            }
             self.ev(li, 0)?;
             if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
                 if let Some(j) = prefetch.take() {
@@ -2447,7 +2524,10 @@ impl<'m> GpuModel<'m> {
                 self.gemv_t(&l.gate_w, self.x.ptr, self.tmp.ptr, 1)?;
                 self.g.launch(self.k["router_topk"], (1, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(pg.ptr + (li * 64) as u64), Arg::P(scratch + 32), Arg::I(c.n_experts as i32), Arg::I(8), Arg::F(c.route_scale), Arg::P(0)])?;
             }
-            self.attention(li)?;
+            self.loop_swap_ring(li, pass);
+            let r = self.attention(li);
+            self.loop_swap_ring(li, pass);
+            r?;
             if aux_pending {
                 aux_pending = false;
                 self.enqueue_aux(1)?;
@@ -2472,15 +2552,26 @@ impl<'m> GpuModel<'m> {
                 self.hc_join_main()?;
                 self.g.launch(self.k["hc_post_mb"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.h.ptr), Arg::P(self.a.ptr), Arg::P(self.mix_f.ptr), Arg::I(d as i32)])?;
             }
-            if std::env::var_os("DSX_DUMP").is_some() && self.pos < 4 {
+            if std::env::var_os("DSX_DUMP").is_some() && self.pos < 4 && pass == 0 {
                 let h: Vec<f32> = self.g.download(self.h.ptr, c.hc * d)?;
                 crate::model::dump("gpu", self.pos, li, &h);
             }
+            if let Some(g) = self.lp.as_ref() {
+                if vi == g.anchor_visit() {
+                    self.hc_join_main()?;
+                    self.loop_anchor(self.h.ptr, self.mix_f.ptr, 1)?;
+                }
+                if g.pass_end(vi) == Some(g.lp.passes - 1) && g.lp.cd_omega != 0.0 {
+                    self.hc_join_main()?;
+                    self.loop_cd(self.h.ptr, 1, 0)?;
+                }
+            }
         }
+        (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         self.hc_pre_norm(&self.mix_f, &self.out_norm, false)?;
         self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
         self.pos += 1;
-        self.seq_base += c.n_layers as u32;
+        self.seq_base += self.n_visits() as u32;
         if let Some(p) = self.prof.as_mut() {
             *p.entry("host: enqueue (no-prof only)").or_default() += t_enq.elapsed().as_secs_f64();
         }
@@ -2515,6 +2606,8 @@ pub struct Snapshot {
 pub struct StateGeometry {
     /// per layer: window ring, bf16 [window][head_dim]
     pub ring_bytes: usize,
+    /// window rings: one per layer, then the loop adapter's per-pass rings (`--loop`)
+    pub n_rings: usize,
     /// per layer: 0, or the compressor's kv + score carry groups (any ratio > 1)
     pub state_bytes: Vec<usize>,
     /// per layer: 0, or one compressed-cache row (bf16 [head_dim]) for the KV source layers
@@ -2530,7 +2623,7 @@ impl StateGeometry {
 
     /// Bytes of a lightweight rewind state (window rings + compressor carry of every layer).
     pub fn rewind_bytes(&self) -> usize {
-        self.ring_bytes * self.layers() + self.state_bytes.iter().sum::<usize>()
+        self.ring_bytes * self.n_rings + self.state_bytes.iter().sum::<usize>()
     }
 
     pub fn state_total(&self) -> usize {
@@ -2655,13 +2748,13 @@ impl GpuModel<'_> {
             comp_row_bytes.push(if l.comp_cache.is_some() { c.head_dim * 2 } else { 0 });
             idx_row_bytes.push(if l.idx_cache.is_some() { c.idx_dim * 2 } else { 0 });
         }
-        StateGeometry { ring_bytes: self.ring_bytes(), state_bytes, comp_row_bytes, idx_row_bytes }
+        StateGeometry { ring_bytes: self.ring_bytes(), n_rings: self.layers.len() + self.loop_rings().len(), state_bytes, comp_row_bytes, idx_row_bytes }
     }
 
     /// Bytes a parked copy of the current sequence needs right now (used rows only, extents aligned).
     pub fn parked_state_bytes(&self) -> usize {
         let geo = self.state_geometry();
-        let mut bytes = align_up(geo.ring_bytes * geo.layers(), crate::hostcache::EXTENT_ALIGN);
+        let mut bytes = align_up(geo.ring_bytes * geo.n_rings, crate::hostcache::EXTENT_ALIGN);
         if geo.state_total() > 0 {
             bytes += align_up(geo.state_total(), crate::hostcache::EXTENT_ALIGN);
         }
@@ -2684,7 +2777,7 @@ impl GpuModel<'_> {
     /// Bytes of a lightweight rewind state (the same layout for prompt checkpoints and prefix anchors).
     pub fn rewind_state_bytes(&self) -> usize {
         let geo = self.state_geometry();
-        let mut bytes = align_up(geo.ring_bytes * geo.layers(), crate::hostcache::EXTENT_ALIGN);
+        let mut bytes = align_up(geo.ring_bytes * geo.n_rings, crate::hostcache::EXTENT_ALIGN);
         if geo.state_total() > 0 {
             bytes += align_up(geo.state_total(), crate::hostcache::EXTENT_ALIGN);
         }
@@ -2698,7 +2791,8 @@ impl GpuModel<'_> {
     pub fn snapshot(&self) -> Result<Snapshot> {
         let rb = self.ring_bytes();
         let offs = self.state_offsets();
-        let rings = self.g.alloc(rb * self.layers.len())?;
+        let nl = self.layers.len();
+        let rings = self.g.alloc(rb * (nl + self.loop_rings().len()))?;
         let states = self.g.alloc(self.state_bytes())?;
         for (i, l) in self.layers.iter().enumerate() {
             self.g.dtod(rings.ptr + (i * rb) as u64, l.window.ptr, rb)?;
@@ -2708,6 +2802,9 @@ impl GpuModel<'_> {
                 self.g.dtod(states.ptr + offs[i] as u64, k.ptr, per)?;
                 self.g.dtod(states.ptr + (offs[i] + per) as u64, s.ptr, per)?;
             }
+        }
+        for (j, r) in self.loop_rings().iter().enumerate() {
+            self.g.dtod(rings.ptr + ((nl + j) * rb) as u64, r.ptr, rb)?;
         }
         self.g.sync()?;
         Ok(Snapshot { pos: self.pos, rings, states, counters: self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect(), engram_len: self.engram_hist.len() })
@@ -2732,6 +2829,10 @@ impl GpuModel<'_> {
             }
             (l.n_comp, l.n_idx) = s.counters[i];
         }
+        let nl = self.layers.len();
+        for (j, r) in self.loop_rings().iter().enumerate() {
+            self.g.dtod(r.ptr, s.rings.ptr + ((nl + j) * rb) as u64, rb)?;
+        }
         self.engram_hist.truncate(s.engram_len);
         self.pos = s.pos;
         self.topk_k = 0;
@@ -2751,6 +2852,10 @@ impl GpuModel<'_> {
                 self.g.dtod(s.states.ptr + (offs[i] + per) as u64, st.ptr, per)?;
             }
         }
+        let nl = self.layers.len();
+        for (j, r) in self.loop_rings().iter().enumerate() {
+            self.g.dtod(s.rings.ptr + ((nl + j) * rb) as u64, r.ptr, rb)?;
+        }
         s.counters = self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect();
         s.engram_len = self.engram_hist.len();
         s.pos = self.pos;
@@ -2762,8 +2867,7 @@ impl GpuModel<'_> {
     /// park/restore boundary groups copies; there is no per-row or per-layer synchronization).
     pub fn capture_rewind(&self, arena: &mut HostCacheArena) -> Result<HostRewindState> {
         let geo = self.state_geometry();
-        let layers = geo.layers();
-        let ring_total = geo.ring_bytes * layers;
+        let ring_total = geo.ring_bytes * geo.n_rings;
         let state_total = geo.state_total();
         let rings = arena.allocate(ring_total).map_err(|e| anyhow::anyhow!("{e}"))?;
         let states = if state_total > 0 {
@@ -2791,6 +2895,9 @@ impl GpuModel<'_> {
                         self.g.dtoh_ptr(base.add(offs[i] + per), s.ptr, per)?;
                     }
                 }
+            }
+            for (j, r) in self.loop_rings().iter().enumerate() {
+                self.g.dtoh_ptr(unsafe { ring_ptr.add((self.layers.len() + j) * geo.ring_bytes) }, r.ptr, geo.ring_bytes)?;
             }
             self.g.sync()
         })();
@@ -2835,6 +2942,10 @@ impl GpuModel<'_> {
             }
             (l.n_comp, l.n_idx) = s.counters[i];
         }
+        let nl = self.layers.len();
+        for (j, r) in self.loop_rings().iter().enumerate() {
+            self.g.htod_ptr(r.ptr, unsafe { ring_ptr.add((nl + j) * geo.ring_bytes) }, geo.ring_bytes)?;
+        }
         self.engram_hist.truncate(s.engram_len);
         self.pos = s.pos;
         self.topk_k = 0;
@@ -2849,7 +2960,7 @@ impl GpuModel<'_> {
     pub fn park_state(&self, arena: &mut HostCacheArena, logits: Vec<f32>) -> Result<ParkedState> {
         let geo = self.state_geometry();
         let layers = geo.layers();
-        let ring_total = geo.ring_bytes * layers;
+        let ring_total = geo.ring_bytes * geo.n_rings;
         let state_total = geo.state_total();
         let mut bytes = 0usize;
         let cleanup = |arena: &mut HostCacheArena, rings: Extent, states: Option<Extent>, comp: Vec<Option<Extent>>, idx: Vec<Option<Extent>>| {
@@ -2939,6 +3050,9 @@ impl GpuModel<'_> {
                     self.g.dtoh_ptr(arena.extent_ptr(e), l.idx_cache.as_ref().expect("index cache").ptr, l.n_idx * geo.idx_row_bytes[i])?;
                 }
             }
+            for (j, r) in self.loop_rings().iter().enumerate() {
+                self.g.dtoh_ptr(unsafe { ring_ptr.add((self.layers.len() + j) * geo.ring_bytes) }, r.ptr, geo.ring_bytes)?;
+            }
             self.g.sync()?;
             Ok((logits, engram))
         })();
@@ -2994,6 +3108,10 @@ impl GpuModel<'_> {
             }
             l.n_comp = n_comp;
             l.n_idx = n_idx;
+        }
+        let nl = self.layers.len();
+        for (j, r) in self.loop_rings().iter().enumerate() {
+            self.g.htod_ptr(r.ptr, unsafe { ring_ptr.add((nl + j) * geo.ring_bytes) }, geo.ring_bytes)?;
         }
         self.engram_hist.clear();
         self.engram_hist.extend_from_slice(&s.engram);
@@ -3088,8 +3206,7 @@ impl GpuModel<'_> {
     /// Earlier chunks skip the decoder half, so the final chunk must cover the decoder cone (19 windows) unless the
     /// whole call fits in one chunk.
     pub fn prefill(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<f32>> {
-        let c = &self.m.cfg;
-        let cone = (c.n_layers - 1 - c.cand_layer) * c.window;
+        let cone = self.cone();
         let total = tokens.len();
         let mut s0 = 0;
         let mut logits = None;

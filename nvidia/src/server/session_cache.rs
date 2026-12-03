@@ -82,6 +82,10 @@ impl CacheContextFingerprint {
         fnv_usize(&mut model, cfg.engram_dim);
         fnv_usize(&mut model, cfg.engram_ngram);
         fnv_usize(&mut model, has_engram as usize);
+        if let Some(l) = crate::looped::Loop::get() {
+            // the loop adapter changes every state the core layers write
+            fnv_bytes(&mut model, l.ident.as_bytes());
+        }
         let vision = vision_path.map(|p| {
             let mut v = fnv(b"dsx-vision-v1");
             fnv_bytes(&mut v, p.to_string_lossy().as_bytes());

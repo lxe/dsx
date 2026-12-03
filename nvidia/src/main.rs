@@ -9,6 +9,13 @@ use std::time::Instant;
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    /// the loop adapter (Looped-DeepSeek-V4.1-Flash: loop.json, entry.safetensors, lora.safetensors): runs the core
+    /// layers --loop-passes times per token. Off by default; same as DSX_LOOP.
+    #[arg(long = "loop", value_name = "DIR", global = true)]
+    loop_dir: Option<PathBuf>,
+    /// core passes with --loop (the adapter trains 2-3; 1 is the stock model)
+    #[arg(long, value_name = "N", default_value_t = 2, global = true)]
+    loop_passes: usize,
 }
 
 #[derive(Subcommand)]
@@ -380,7 +387,12 @@ fn fetch_mtp(dir: &std::path::Path, repo: &str, hub: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    if let Some(dir) = &cli.loop_dir {
+        let l = dsx::looped::Loop::configure(dir, cli.loop_passes)?;
+        eprintln!("loop adapter: {}", l.ident);
+    }
+    match cli.cmd {
         Cmd::Ref { model, engram, ids, n, dump_logits } => {
             let t0 = Instant::now();
             let m = load(&model, engram.as_deref())?;
@@ -685,8 +697,8 @@ fn main() -> Result<()> {
             let m = load(&model, engram.as_deref())?;
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
             let pb = gm.pb.take().unwrap();
-            // chunk plan: the final chunk must hold the decoder cone (19 x 128 tokens) or the whole prompt
-            let cone = (m.cfg.n_layers - 1 - m.cfg.cand_layer) * m.cfg.window;
+            // chunk plan: the final chunk must hold the decoder cone (19 x 128 tokens, more with --loop) or the whole prompt
+            let cone = gm.cone();
             let total = ids.len();
             let mut bounds = vec![];
             let mut s0 = 0;

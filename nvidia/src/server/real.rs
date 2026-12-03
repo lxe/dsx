@@ -492,8 +492,7 @@ fn prefill_with_anchors(
     max_anchors: usize,
 ) -> Result<(Vec<f32>, Vec<(usize, HostRewindState)>)> {
     anyhow::ensure!(!tokens.is_empty(), "empty prompt tail");
-    let c = &gm.m.cfg;
-    let cone = (c.n_layers - 1 - c.cand_layer) * c.window;
+    let cone = gm.cone();
     let start = gm.pos;
     let final_pos = start + tokens.len();
     let pb = gm.pb.take().expect("prefill buffers");

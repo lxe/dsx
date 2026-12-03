@@ -3,7 +3,8 @@
 //! GPU0 publishes each layer's picks and expert input (`publish_route`) and raises `route`. The CPU worker thread
 //! (spinning on core 16) computes the RAM-resident experts and raises `cpu`. Each aux GPU's stream waits on `route`
 //! (cuStreamWaitValue32), runs its resident experts and raises its own flag (`aux_flag`). GPU0 waits on all of them
-//! and adds everything (`combine_experts`). Flags are sequence numbers: token k, layer l -> k * n_layers + l + 1.
+//! and adds everything (`combine_experts`). Flags are sequence numbers: token k, visit v -> k * visits + v + 1 (a visit is
+//! a layer, or with the loop adapter a layer on one pass).
 
 use crate::cpu::moe::{CpuMoe, ExpertW};
 use crate::cpu::pool::{Pool, pin_to, topology};
@@ -98,7 +99,7 @@ impl Xch {
     pub fn y_cpu(&self, t: usize) -> &mut [f32] {
         unsafe { std::slice::from_raw_parts_mut(self.at(X + 32 * self.dim), t * self.dim) }
     }
-    /// deferred result slot of layer `l` under DSX_DEFER (even layers: y_cpu2, odd: y_cpu3)
+    /// deferred result slot of visit `l` under DSX_DEFER (even visits: y_cpu2, odd: y_cpu3)
     #[allow(clippy::mut_from_ref)]
     pub fn y_cpu_deferred(&self, l: usize, t: usize) -> &mut [f32] {
         let off = if l % 2 == 0 { y_cpu2(self.dim) } else { y_cpu3(self.dim) };
@@ -178,7 +179,9 @@ pub fn wall_ns() -> u64 {
 
 impl CpuWorker {
     /// `on_cpu[l][e]`: the CPU computes expert e of layer l (not resident on a GPU).
-    pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>) -> CpuWorker {
+    /// `visits`: the layer of each handoff in a token (the layers in order, or the loop adapter's walk, which visits
+    /// the core layers once per pass)
+    pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>) -> CpuWorker {
         let ne = m.cfg.n_experts;
         let on_cpu: Arc<Vec<AtomicBool>> = Arc::new(on_cpu.iter().flatten().map(|&b| AtomicBool::new(b)).collect());
         let score: Arc<Vec<AtomicU32>> = Arc::new((0..on_cpu.len()).map(|_| AtomicU32::new(0)).collect());
@@ -206,6 +209,7 @@ impl CpuWorker {
                 let cpus: Vec<usize> = list.unwrap_or_else(|| topo.pool[..n].to_vec());
                 let mut cm = CpuMoe::new(Pool::new(&cpus, Duration::from_millis(50)));
                 let nl = m.cfg.n_layers;
+                let nv = visits.len();
                 let d = m.cfg.dim;
                 let mut seq = 0u32;
                 let mut x = vec![0f32; d];
@@ -219,7 +223,8 @@ impl CpuWorker {
                 let tier = crate::tier::for_worker(nl, ne);
                 loop {
                     seq += 1;
-                    let l = (seq as usize - 1) % nl;
+                    let vi = (seq as usize - 1) % nv;
+                    let l = visits[vi];
                     while xch.flag(ROUTE).load(Ordering::Acquire) < seq {
                         if st.load(Ordering::Relaxed) {
                             return;
@@ -290,7 +295,7 @@ impl CpuWorker {
                     let (sel, wts) = (xch.sel(nt * top_k).to_vec(), xch.wts(nt * top_k).to_vec());
                     if let Some(t) = tier {
                         t.note_picks(l, &sel, top_k, if nt == 1 { defer() } else { None });
-                        if l + 1 == nl {
+                        if vi + 1 == nv {
                             t.note_decode();
                         }
                     }
@@ -300,7 +305,7 @@ impl CpuWorker {
                     if let Some(f) = route_log.as_mut() {
                         use std::io::Write;
                         let _ = writeln!(f, "{l} {}", sel.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" "));
-                        if l + 1 == nl {
+                        if vi + 1 == nv {
                             let _ = f.flush();
                         }
                     }
@@ -382,11 +387,11 @@ impl CpuWorker {
                         if !dexperts.is_empty() && !noop {
                             cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
                         }
-                        xch.y_cpu_deferred(l, nt).copy_from_slice(&y);
+                        xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
                         xch.flag(CPUD).store(seq, Ordering::Release);
                     }
-                    if l + 1 == nl {
-                        // end of a pass: decay the usage scores (after the flag, off the critical path)
+                    if vi + 1 == nv {
+                        // end of a token: decay the usage scores (after the flag, off the critical path)
                         let dk = decay();
                         for a in sc.iter() {
                             let v = f32::from_bits(a.load(Ordering::Relaxed));

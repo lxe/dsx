@@ -24,11 +24,11 @@ const ENTRY_EPS: f32 = 1e-6;
 
 /// One low-rank update `y += scale * (x A) B`, A [in][r] and B [r][out] (the trainer's layout), f32.
 pub struct Lora {
-    a: Vec<f32>,
-    b: Vec<f32>,
-    inp: usize,
-    out: usize,
-    r: usize,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub inp: usize,
+    pub out: usize,
+    pub r: usize,
 }
 
 impl Lora {
@@ -76,23 +76,28 @@ pub struct LayerLora {
     pub scale: f32,
 }
 
-struct Entry {
-    gs: Vec<f32>,
-    gm: Vec<f32>,
-    a: Vec<f32>,
-    b: Vec<f32>,
-    rank: usize,
+/// The workspace entry of one pass: gs, gm f32 [hc][hidden], a [2 hidden][rank], b [rank][hidden].
+pub struct Entry {
+    pub gs: Vec<f32>,
+    pub gm: Vec<f32>,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rank: usize,
 }
 
 pub struct Loop {
     pub core: (usize, usize),
     pub passes: usize,
-    trained_passes: usize,
-    entries: Vec<Entry>,
-    core_lora: HashMap<usize, LayerLora>,
-    coda_lora: HashMap<usize, LayerLora>,
+    pub trained_passes: usize,
+    pub entries: Vec<Entry>,
+    pub core_lora: HashMap<usize, LayerLora>,
+    pub coda_lora: HashMap<usize, LayerLora>,
     pub cd_omega: f32,
+    /// what was loaded, for logs and cache keys: dir, passes and the options
+    pub ident: String,
 }
+
+static LOOP: OnceLock<Option<Loop>> = OnceLock::new();
 
 fn f32s(st: &SafeTensors, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
     let t = st.get(name)?;
@@ -164,13 +169,38 @@ impl Loop {
             if anchor_only { ", anchor only" } else if zero { ", ZEROED" } else { "" },
             if cd_omega != 0.0 { format!(", LoopCD {cd_omega}") } else { String::new() }
         );
-        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega })
+        ensure!(passes >= 1, "loop passes: {passes}");
+        let ident = format!("{} x{passes}{}{}{}", dir.display(), if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
+        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, ident })
     }
 
-    /// The process-wide loop from `DSX_LOOP*`, or None (the stock model).
+    /// Set the process-wide loop (the `--loop` flag), before anything calls `get`. The DSX_LOOP_* options still apply.
+    pub fn configure(dir: &Path, passes: usize) -> Result<&'static Loop> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let cd = env("DSX_LOOP_CD").map(|v| v.parse()).transpose()?.unwrap_or(0.0);
+        let anchor_only = env("DSX_LOOP_ANCHOR_ONLY").is_some_and(|v| v == "1");
+        let zero = env("DSX_LOOP_ZERO").is_some_and(|v| v == "1");
+        let l = Loop::load(dir, passes, anchor_only, zero, cd)?;
+        ensure!(LOOP.set(Some(l)).is_ok(), "the loop adapter was already set");
+        Ok(LOOP.get().unwrap().as_ref().unwrap())
+    }
+
+    /// The layer visits of one token, (layer, pass): layers before the core once, the core `passes` times, then the
+    /// coda. Without a loop (or one pass) every layer once, in order.
+    pub fn visits(lp: Option<&Loop>, n_layers: usize) -> Vec<(usize, usize)> {
+        match lp.filter(|l| l.passes > 1) {
+            None => (0..n_layers).map(|l| (l, 0)).collect(),
+            Some(l) => (0..l.core.0)
+                .map(|i| (i, 0))
+                .chain((0..l.passes).flat_map(|p| (l.core.0..l.core.1).map(move |i| (i, p))))
+                .chain((l.core.1..n_layers).map(|i| (i, 0)))
+                .collect(),
+        }
+    }
+
+    /// The process-wide loop from `--loop` (`configure`) or `DSX_LOOP*`, or None (the stock model).
     pub fn get() -> Option<&'static Loop> {
-        static L: OnceLock<Option<Loop>> = OnceLock::new();
-        L.get_or_init(|| {
+        LOOP.get_or_init(|| {
             let dir = std::env::var_os("DSX_LOOP").filter(|v| !v.is_empty())?;
             let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
             let passes = env("DSX_LOOP_PASSES").map(|v| v.parse().expect("DSX_LOOP_PASSES")).unwrap_or(2);
@@ -194,10 +224,15 @@ impl Loop {
         }
     }
 
+    /// The entry weights of pass `p` >= 1 (passes past the trained count reuse the last trained entry)
+    pub fn entry_for(&self, p: usize) -> &Entry {
+        &self.entries[p.min(self.trained_passes - 1) - 1]
+    }
+
     /// The workspace entry of pass `p` >= 1: per hyper-connection stream,
     /// `a + tanh(gs) (rms_match(norm s, a) - a) + gm ([norm s, norm a] A B)`, rounded once to bf16.
     pub fn entry(&self, p: usize, anchor: &[f32], s: &[f32], hc: usize, d: usize) -> Vec<f32> {
-        let e = &self.entries[p.min(self.trained_passes - 1) - 1];
+        let e = self.entry_for(p);
         let mut out = vec![0f32; hc * d];
         for k in 0..hc {
             let (a, sv) = (&anchor[k * d..(k + 1) * d], &s[k * d..(k + 1) * d]);
