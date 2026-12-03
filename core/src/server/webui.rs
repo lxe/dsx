@@ -1,4 +1,4 @@
-//! llama.cpp's web UI (tools/ui, MIT), built into webui/dist (webui/build.sh) and embedded in the binary, served at /.
+//! llama.cpp's chat app (ui/apps/chat, MIT), built into webui/dist (webui/build.sh) and embedded in the binary, served at /.
 //! It talks to the same OpenAI endpoints as any client, plus the llama.cpp extras answered here: /props, /slots,
 //! and `timings` on streamed chat completions (mod.rs).
 
