@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""overlay_gguf.py OUT BASE.gguf REPO LAYERS TENSORS [--name NAME] [--check UPSTREAM] [--lora DIR]
+"""overlay_gguf.py OUT BASE.gguf REPO LAYERS TENSORS [--name NAME] [--check UPSTREAM] [--lora DIR] [--source-id ID]
 A dsx overlay: a GGUF of the dense matrices a fine-tune or weight edit of DeepSeek-V4.1-Flash changed, quantized the
 way BASE stores them (Q8_0), for `dsx-server --overlay OUT` over BASE (core/src/gguf.rs Gguf::overlay).
 
@@ -15,7 +15,10 @@ where REPO does.
 
 --lora DIR merges a LoRA into the matrices before quantizing: W + scale (A B)^T per layer and site. DIR is a
 Looped-DeepSeek-V4.1 adapter (loop.json, core/ and coda/adapter.safetensors; core/src/looped.rs), whose LoRA run
-once over the core and coda layers is all of its measured gain (docs/looped.md). HF_TOKEN or ~/.cache/huggingface/token is sent when present (gated repos)."""
+once over the core and coda layers is all of its measured gain (docs/looped.md).
+
+--source-id ID names REPO in the overlay's metadata when REPO is a local directory (default: the directory's name), so
+no local path is recorded; the LoRA is recorded by its directory name and loop.json's run and step. HF_TOKEN or ~/.cache/huggingface/token is sent when present (gated repos)."""
 import json, os, re, struct, sys, time, urllib.request
 import numpy as np
 
@@ -199,8 +202,8 @@ def base_tensor(path, name):
 def main():
     a = sys.argv[1:]
     opt = lambda k: (a.pop(a.index(k) + 1), a.remove(k))[0] if k in a else None
-    name, check, lora = opt('--name'), opt('--check'), opt('--lora')
-    lora = LoopLora(lora) if lora else None
+    name, check, lora_dir, source_id = opt('--name'), opt('--check'), opt('--lora'), opt('--source-id')
+    lora = LoopLora(lora_dir) if lora_dir else None
     out, base, repo, layers, tens = a
     lo, hi = map(int, layers.split('-'))
     hf = tens.split(',')
@@ -231,9 +234,11 @@ def main():
             tensors.append((gname, dims, q))
             print(f'{gname}: {x.shape[0]} x {x.shape[1]}, {sum(1 for i in range(0, len(q), 34) if q[i:i + 34] != old[i:i + 34])} of {len(q) // 34} blocks differ from the base', flush=True)
     kv = [('general.architecture', 'deepseek41'), ('general.type', 'adapter'), ('general.name', name or f'{repo.split("/")[-1]} overlay'),
-          ('dsx.overlay.source', repo if os.path.isdir(repo) else f'https://huggingface.co/{repo}')]
+          ('dsx.overlay.source', (source_id or os.path.basename(os.path.normpath(repo))) if os.path.isdir(repo) else f'https://huggingface.co/{repo}')]
     if bname: kv.append(('dsx.overlay.base', bname))
-    if lora: kv.append(('dsx.overlay.lora', os.path.abspath(sys.argv[sys.argv.index('--lora') + 1])))
+    if lora:
+        src = json.load(open(os.path.join(lora_dir, 'loop.json'))).get('source', {})
+        kv.append(('dsx.overlay.lora', f"{os.path.basename(os.path.normpath(lora_dir))} ({src.get('run', '?')} step {src.get('step', '?')})"))
     s = lambda x: struct.pack('<Q', len(x.encode())) + x.encode()
     hdr = bytearray(b'GGUF' + struct.pack('<IQQ', 3, len(tensors), len(kv)))
     for k, v in kv: hdr += s(k) + struct.pack('<I', 8) + s(v)
