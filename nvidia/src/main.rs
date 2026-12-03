@@ -914,10 +914,12 @@ fn main() -> Result<()> {
             }
         }
         Cmd::RefEval { model, engram, eval, seqs, len, topk, steps, per_pos } => {
+            // without teacher files (a plain token set): NLL only, KL and top-1 read 0
             let rd = |f: &str| std::fs::read(eval.join(f));
             let toks: Vec<u32> = rd("heldout.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32).collect();
-            let tidx: Vec<i32> = rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
-            let tlp: Vec<f32> = rd("teacher_lp.f32")?.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let teacher = eval.join("teacher_idx.i32").exists();
+            let tidx: Vec<i32> = if teacher { rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect() } else { vec![0; toks.len() * topk] };
+            let tlp: Vec<f32> = if teacher { rd("teacher_lp.f32")?.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() } else { vec![f32::NEG_INFINITY; toks.len() * topk] };
             let m = load(&model, engram.as_deref())?;
             let (mut nll, mut kl, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize);
             let mut rows: Vec<u8> = vec![];
@@ -935,7 +937,8 @@ fn main() -> Result<()> {
                     let n1 = -lq(seq[p + 1] as usize);
                     let k1 = ti.iter().zip(tl).map(|(&i, &lt)| (lt as f64).exp() * (lt as f64 - lq(i as usize))).sum::<f64>();
                     let am = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
-                    let a1 = (am as i32 == ti[0]) as usize;
+                    let a1 = (teacher && am as i32 == ti[0]) as usize;
+                    let k1 = if teacher { k1 } else { 0.0 };
                     rows.extend([n1, k1, a1 as f64].iter().flat_map(|v| v.to_le_bytes()));
                     nll += n1;
                     kl += k1;
