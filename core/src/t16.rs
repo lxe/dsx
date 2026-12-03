@@ -185,6 +185,46 @@ pub fn forward(bytes: &[u8], ty: GType, k: usize, n: usize, x: &[f32]) -> Vec<f3
     y
 }
 
+/// `forward` fast, for the CPU reference: tile columns in parallel, each weight read from the tile through a 32-bit
+/// window and a byte-sum table, never building the matrix. Same math as `forward`, f32 sums in tile order.
+pub fn matvec(bytes: &[u8], ty: GType, k: usize, n: usize, x: &[f32]) -> Vec<f32> {
+    use crate::numerics::fwht_blocks;
+    use rayon::prelude::*;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| (0..=510).map(value_of_bytesum).collect());
+    let k2 = k2(ty).unwrap();
+    let (tr, suh, svh) = parts(bytes, ty, k, n);
+    let mut xs: Vec<f32> = x.iter().zip(&suh).map(|(a, s)| a * s).collect();
+    fwht_blocks(&mut xs);
+    let (kt, tb, nb) = (k / 16, tile_bytes(k2), 128 * k2);
+    // each position's window start bit, the same for every tile
+    let starts: Vec<usize> = (0..256).map(|t| (bit_end(k2, t) + nb - 16) % nb).collect();
+    let mut y = vec![0f32; n];
+    y.par_chunks_mut(16).enumerate().for_each_init(
+        || vec![0u8; tb + 4],
+        |pad, (tj, yc)| {
+            let mut acc = [0f32; 16];
+            for ti in 0..kt {
+                let tile = &tr[(tj * kt + ti) * tb..][..tb];
+                pad[..tb].copy_from_slice(tile);
+                pad[tb..tb + 4].copy_from_slice(&tile[..4]); // the stream is circular
+                let xt = &xs[16 * ti..16 * ti + 16];
+                for (t, &b0) in starts.iter().enumerate() {
+                    let w = u32::from_be_bytes([pad[b0 >> 3], pad[(b0 >> 3) + 1], pad[(b0 >> 3) + 2], pad[(b0 >> 3) + 3]]);
+                    let st = (w >> (16 - (b0 & 7))) & 0xFFFF;
+                    let p = st.wrapping_mul(MUL) & 0xFFFF;
+                    acc[t / 16] += table[((p & 0xFF) + (p >> 8)) as usize] * xt[t % 16];
+                }
+            }
+            yc.copy_from_slice(&acc);
+        },
+    );
+    fwht_blocks(&mut y);
+    y.iter_mut().zip(&svh).for_each(|(v, s)| *v *= s);
+    y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +251,31 @@ mod tests {
         // bit 0 is covered by windows ending at bits 1..=16, i.e. positions whose end bit (t+1)*2 is in 1..=16
         assert_eq!(hits, (0..8).collect::<Vec<_>>());
         assert_eq!(state(&w, k2, 7), 0x8000); // the window of bits 0..16: bit 0 is its MSB
+    }
+
+    #[test]
+    fn fast_matvec_matches_forward() {
+        let (k, n) = (256, 128);
+        for k2 in 3..=5 {
+            let ty = ty_for_k2(k2).unwrap();
+            let mut bytes = vec![0u8; matrix_bytes(ty, k, n)];
+            let mut s = 0x2545f491u32;
+            let tb = trellis_bytes(k2, k, n);
+            for b in bytes[..tb].iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                *b = s as u8;
+            }
+            for (i, c) in bytes[tb..].chunks_exact_mut(2).enumerate() {
+                c.copy_from_slice(&f16::from_f32(0.5 + (i % 5) as f32 * 0.1).to_bits().to_le_bytes());
+            }
+            let x: Vec<f32> = (0..k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+            let (y, f) = (matvec(&bytes, ty, k, n, &x), forward(&bytes, ty, k, n, &x));
+            for j in 0..n {
+                assert!((y[j] - f[j]).abs() < 1e-4 * (1.0 + f[j].abs()), "k2 {k2} out {j}: {} vs {}", y[j], f[j]);
+            }
+        }
     }
 
     #[test]

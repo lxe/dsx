@@ -347,9 +347,8 @@ pub fn matvec(w: &Mat, x: &[f32], y: &mut [f32]) {
         x
     };
     if crate::t16::k2(w.ty).is_some() {
-        // no rows to decode one at a time: build the effective matrix once
-        let e = crate::t16::dequant_effective(w.bytes(), w.ty, w.cols, w.rows);
-        y.par_iter_mut().enumerate().for_each(|(j, yv)| *yv = dot(&e[j * w.cols..(j + 1) * w.cols], x));
+        // no rows to decode one at a time: walk the trellis tile by tile
+        y.copy_from_slice(&crate::t16::matvec(w.bytes(), w.ty, w.cols, w.rows, x));
         return;
     }
     y.par_chunks_mut(64).enumerate().for_each_init(
