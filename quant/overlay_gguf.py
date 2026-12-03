@@ -3,7 +3,7 @@
 A dsx overlay: a GGUF of the dense matrices a fine-tune or weight edit of DeepSeek-V4.1-Flash changed, quantized the
 way BASE stores them (Q8_0), for `dsx-server --overlay OUT` over BASE (core/src/gguf.rs Gguf::overlay).
 
-REPO is a Hugging Face model id in DeepSeek's FP8 layout (FP8 E4M3 weights, E8M0 scale per 128x128 block). Only the
+REPO is a Hugging Face model id (or a local checkpoint directory) in DeepSeek's FP8 layout (FP8 E4M3 weights, E8M0 scale per 128x128 block). Only the
 named tensors are read, by HTTP range requests, so an edit of a few matrices costs its own size to fetch, not the
 checkpoint's. LAYERS is a range like 10-36; TENSORS is a comma list of HF names below `layers.L.` (attn.wo_b,
 ffn.shared_experts.w2, ...). Find the changed ones first by comparing the two repos' tensors, e.g. abliteration
@@ -38,6 +38,30 @@ def fetch(repo, f, a, b, tries=6):
             if i == tries - 1: raise
         time.sleep(2 + 3 * i)
     raise IOError(f'{repo}/{f}: short read')
+
+
+class LocalRepo:
+    """a checkpoint directory on disk with the same layout (REPO or UPSTREAM given as a path)"""
+    def __init__(s, d):
+        s.repo, s.d = d, d
+        s.map = json.load(open(os.path.join(d, 'model.safetensors.index.json')))['weight_map']
+        s.hdr = {}
+
+    def tensor(s, name):
+        f = s.map[name]
+        with open(os.path.join(s.d, f), 'rb') as fh:
+            if f not in s.hdr:
+                n = struct.unpack('<Q', fh.read(8))[0]
+                s.hdr[f] = (8 + n, json.loads(fh.read(n)))
+            base, h = s.hdr[f]
+            t = h[name]
+            a, b = t['data_offsets']
+            fh.seek(base + a)
+            return t['dtype'], t['shape'], fh.read(b - a)
+
+
+def open_repo(r):
+    return LocalRepo(r) if os.path.isdir(r) else Repo(r)
 
 
 class Repo:
@@ -182,14 +206,14 @@ def main():
     hf = tens.split(',')
     bname = base_tensor(base, None).get('general.name')
     if check:
-        up = Repo(check)
+        up = open_repo(check)
         for t in hf:
             L = lo
             dims, want = base_tensor(base, f'blk.{L}.{HF_TO_GGUF[t]}.weight')
             got = q8_0(dequant(up, f'layers.{L}.{t}'))
             assert got == want, f'{check} layers.{L}.{t}: this quantizer does not reproduce {base}'
             print(f'check: {check} layers.{L}.{t} -> Q8_0 matches the base byte for byte', flush=True)
-    r = Repo(repo)
+    r = open_repo(repo)
     tensors = []
     for L in range(lo, hi + 1):
         for t in hf:
@@ -207,7 +231,7 @@ def main():
             tensors.append((gname, dims, q))
             print(f'{gname}: {x.shape[0]} x {x.shape[1]}, {sum(1 for i in range(0, len(q), 34) if q[i:i + 34] != old[i:i + 34])} of {len(q) // 34} blocks differ from the base', flush=True)
     kv = [('general.architecture', 'deepseek41'), ('general.type', 'adapter'), ('general.name', name or f'{repo.split("/")[-1]} overlay'),
-          ('dsx.overlay.source', f'https://huggingface.co/{repo}')]
+          ('dsx.overlay.source', repo if os.path.isdir(repo) else f'https://huggingface.co/{repo}')]
     if bname: kv.append(('dsx.overlay.base', bname))
     if lora: kv.append(('dsx.overlay.lora', os.path.abspath(sys.argv[sys.argv.index('--lora') + 1])))
     s = lambda x: struct.pack('<Q', len(x.encode())) + x.encode()
