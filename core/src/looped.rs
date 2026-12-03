@@ -96,6 +96,9 @@ pub struct Loop {
     /// DSX_LOOP_FOLD=1: skip the core's stock pass 0 (anchor-only entries never read it), so the core runs `passes - 1`
     /// times, each with the LoRA
     pub fold: bool,
+    /// DSX_LOOP_PLAIN=1: training-free looping. The core repeats on its own output (no entry, no LoRA, the mixes run
+    /// on as if layer core.1 - 1 were followed by core.0); the adapter's weights are loaded but zeroed
+    pub plain: bool,
     /// what was loaded, for logs and cache keys: dir, passes and the options
     pub ident: String,
 }
@@ -137,6 +140,9 @@ impl Loop {
         ensure!(!fold || cd_omega == 0.0, "DSX_LOOP_FOLD and LoopCD: LoopCD needs the pass before the last");
         // a folded loop drops pass 0, whose output only the state half of the entry reads
         let anchor_only = anchor_only || fold;
+        let plain = std::env::var("DSX_LOOP_PLAIN").is_ok_and(|v| v == "1");
+        ensure!(!(plain && (fold || cd_omega != 0.0)), "DSX_LOOP_PLAIN with DSX_LOOP_FOLD or LoopCD");
+        let zero = zero || plain;
         // DSX_LOOP_ABLATE=core,coda,entry: switch parts of the adapter off (attribution experiments)
         let ablate = std::env::var("DSX_LOOP_ABLATE").unwrap_or_default();
         let off = |part: &str| ablate.split(',').any(|p| p.trim() == part);
@@ -180,8 +186,8 @@ impl Loop {
             if cd_omega != 0.0 { format!(", LoopCD {cd_omega}") } else { String::new() }
         );
         ensure!(passes >= 1, "loop passes: {passes}");
-        let ident = format!("{} x{passes}{}{}{}{}{}", dir.display(), if ablate.is_empty() { String::new() } else { format!(" ablate:{ablate}") }, if fold { " fold" } else { "" }, if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
-        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, fold, ident })
+        let ident = format!("{} x{passes}{}{}{}{}{}{}", dir.display(), if plain { " plain" } else { "" }, if ablate.is_empty() { String::new() } else { format!(" ablate:{ablate}") }, if fold { " fold" } else { "" }, if anchor_only { " anchor-only" } else { "" }, if zero { " zero" } else { "" }, if cd_omega != 0.0 { format!(" cd{cd_omega}") } else { String::new() });
+        Ok(Loop { core, passes, trained_passes, entries, core_lora, coda_lora, cd_omega, fold, plain, ident })
     }
 
     /// Set the process-wide loop (the `--loop` flag), before anything calls `get`. The DSX_LOOP_* options still apply.

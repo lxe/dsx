@@ -1325,8 +1325,11 @@ impl Model {
             }
             let (mut s_prev, mut s_cur) = (vec![], vec![]);
             for p in lp.fold as usize..lp.passes {
-                pre_mix = anchor_pre.clone();
-                if p > 0 {
+                if !(lp.plain && p > 0) {
+                    // a plain (training-free) pass reads the previous pass's output and mixes as they are
+                    pre_mix = anchor_pre.clone();
+                }
+                if p > 0 && !lp.plain {
                     // folded: no pass 0 output, and the anchor-only entry does not read it
                     st.h = lp.entry(p, &anchor, if s_cur.is_empty() { &anchor } else { &s_cur }, c.hc, d);
                     st.topk = topk.clone();

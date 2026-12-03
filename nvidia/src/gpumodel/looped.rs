@@ -174,7 +174,7 @@ impl GpuLoop {
     /// pass number if visit `vi` starts a pass >= 1 (enters through the workspace entry)
     pub fn enters(&self, vi: usize) -> Option<usize> {
         let (li, p) = self.visits[vi];
-        (li == self.lp.core.0 && p >= 1).then_some(p)
+        (li == self.lp.core.0 && p >= 1 && !self.lp.plain).then_some(p)
     }
 
     /// visit `vi` ends a pass of the core
