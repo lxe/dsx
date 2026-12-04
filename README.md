@@ -153,6 +153,7 @@ needs prefill. [DESIGN.md](DESIGN.md) describes the execution and memory layout.
 | [Overlays](docs/overlays.md) | Small GGUFs that replace a few tensors at load, such as the uncensored overlay |
 | [Loop adapter](docs/looped.md) | `--loop`: the Looped-DeepSeek adapter, where its gain comes from, and its merged overlay |
 | [Published quants](docs/published-quants.md) | Other V4.1-Flash quants as T16 sources, and what to borrow from them |
+| [Long reasoning](docs/overthinking.md) | Why V4.1 thinks for 10-25K tokens: hosted FP8 vs dsx, recommended sampling and effort, per-position KL against FP8 |
 | [NVIDIA runner](nvidia/README.md) | CLI tools, build details and debugging |
 | [AMD runner](amd/README.md) | The separate MI325X implementation and model |
 | [Measurements](docs/current-state.md) | Current runtime status, quality evidence and benchmark history |
