@@ -197,6 +197,12 @@ enum Cmd {
         /// score only predictions of positions >= FROM in each sequence (llama-perplexity scores the second half)
         #[arg(long, default_value_t = 0)]
         from: usize,
+        /// write each scored position's (nll, kl, top1) as f64 LE triples here, for per-position comparisons
+        #[arg(long)]
+        per_pos: Option<PathBuf>,
+        /// i32 LE token ids: --per-pos gains a fourth column, the model's probability mass on these tokens
+        #[arg(long)]
+        watch: Option<PathBuf>,
     },
     /// Teacher-force a conversation through decode: per-position log-prob, rank and entropy of each continuation
     /// token, and the probability of ending the reasoning (`</think>`). TSV to stdout.
@@ -967,7 +973,7 @@ fn main() -> Result<()> {
             println!("{{\"tokens\": {cnt}, \"nll\": {:.6}, \"ppl\": {:.4}, \"kl_top{topk}\": {:.6}, \"top1_agree\": {:.6}, \"s_per_token\": {:.2}}}", nll / cnt as f64, (nll / cnt as f64).exp(), kl / cnt as f64, agree as f64 / cnt as f64, t0.elapsed().as_secs_f64() / cnt as f64);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Eval { model, engram, eval, seqs, len, topk, gpu0_gb, gpu1_gb, arena_gb, rank, decode, from } => {
+        Cmd::Eval { model, engram, eval, seqs, len, topk, gpu0_gb, gpu1_gb, arena_gb, rank, decode, from, per_pos, watch } => {
             let rd = |f: &str| std::fs::read(eval.join(f));
             let toks: Vec<u32> = rd("heldout.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32).collect();
             let tidx: Vec<i32> = rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -975,6 +981,11 @@ fn main() -> Result<()> {
             let m = load(&model, engram.as_deref())?;
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, len + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: len, rank })?;
             let (mut nll, mut kl, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize);
+            let mut rows: Vec<u8> = vec![];
+            let watch: Vec<usize> = match &watch {
+                Some(f) => std::fs::read(f)?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as usize).collect(),
+                None => vec![],
+            };
             let t0 = Instant::now();
             // --decode: the steps alone (teacher-forced: every arm decodes the same tokens), for speed A/Bs
             let (mut steps, mut t_steps) = (0usize, 0f64);
@@ -992,15 +1003,25 @@ fn main() -> Result<()> {
                     let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
                     let lse = mx + l.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
                     let lq = |i: usize| l[i] as f64 - lse;
-                    nll -= lq(seq[p + 1] as usize);
+                    let n1 = -lq(seq[p + 1] as usize);
                     let row = sq * (len - 1) + p;
                     let (ti, tl) = (&tidx[row * topk..(row + 1) * topk], &tlp[row * topk..(row + 1) * topk]);
-                    kl += ti.iter().zip(tl).map(|(&i, &lt)| (lt as f64).exp() * (lt as f64 - lq(i as usize))).sum::<f64>();
+                    let k1 = ti.iter().zip(tl).map(|(&i, &lt)| (lt as f64).exp() * (lt as f64 - lq(i as usize))).sum::<f64>();
                     let am = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
-                    agree += (am as i32 == ti[0]) as usize;
+                    let a1 = am as i32 == ti[0];
+                    rows.extend([n1, k1, a1 as u8 as f64].iter().flat_map(|v| v.to_le_bytes()));
+                    if !watch.is_empty() {
+                        rows.extend(watch.iter().map(|&i| lq(i).exp()).sum::<f64>().to_le_bytes());
+                    }
+                    nll += n1;
+                    kl += k1;
+                    agree += a1 as usize;
                     cnt += 1;
                 }
                 eprintln!("seq {sq}: running ppl {:.3} kl {:.4} top1 {:.4} ({:.0} s)", (nll / cnt as f64).exp(), kl / cnt as f64, agree as f64 / cnt as f64, t0.elapsed().as_secs_f64());
+            }
+            if let Some(f) = per_pos {
+                std::fs::write(f, rows)?;
             }
             if decode {
                 println!("teacher-forced decode {steps} steps in {t_steps:.2} s ({:.2} tok/s)", steps as f64 / t_steps);
