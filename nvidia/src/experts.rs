@@ -392,7 +392,7 @@ impl GpuExperts {
         };
         let (cgu, cd) = if split == T16Split::Auto { (T16_SGU_MAX, T16_SD_MAX) } else { (sgu, sd) };
         let t16b = if t16.iter().any(|v| v.is_some()) {
-            for n in ["qe_prep_gu", "qe_gemv_gu_3", "qe_gemv_gu_4", "qe_gemv_gu_5", "t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
+            for n in ["t16d_prep_gu", "t16d_gemv_gu_3", "t16d_gemv_gu_4", "t16d_gemv_gu_5", "t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
                 k.insert(n, g.kernel(n)?);
             }
             let (p, d, i) = (MAXT * MAXK, c.dim, c.inter);
@@ -832,13 +832,14 @@ impl GpuExperts {
         // cp.async: there the plain kernel is picked by the device arch at run time (the env still overrides).
         let old = g.is_pre_sm80() || std::env::var("DSX_T16_GEMV").is_ok_and(|v| v == "0");
         let gemv = |k2: usize| self.k[if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
+        // Pair gate and up along grid.y for single-token decode. Each role keeps its own scratch.
         static PAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !old && t == 1 && *PAIR.get_or_init(|| std::env::var("QE_GU").as_deref() == Ok("1")) {
+        if !old && t == 1 && *PAIR.get_or_init(|| std::env::var("DSX_T16_PAIR_GU").as_deref() == Ok("1")) {
             let xy = |w| (blocks(w).0, 2, 1);
-            g.launch(self.k["qe_prep_gu"], xy(picks * dim / 256), 128, 0, &[
+            g.launch(self.k["t16d_prep_gu"], xy(picks * dim / 256), 128, 0, &[
                 Arg::P(x), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32),
                 Arg::I(kg as i32), Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu)])?;
-            let pair = ["qe_gemv_gu_3", "qe_gemv_gu_4", "qe_gemv_gu_5"][kg - 3];
+            let pair = ["t16d_gemv_gu_3", "t16d_gemv_gu_4", "t16d_gemv_gu_5"][kg - 3];
             g.launch(self.k[pair], xy(picks * inter / 32 * sgu), 128, 0, &[
                 Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu),
                 Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(sgu as i32), Arg::P(b.pg), Arg::P(b.pu)])?;

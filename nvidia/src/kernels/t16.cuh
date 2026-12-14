@@ -268,7 +268,7 @@ __device__ __forceinline__ const unsigned char *t16_mat(const ExpSlot &s, const 
 
 // x: [T][k] (per token, xpp = 0) or [T K][k] (per pick, xpp = 1). Out: xp [T K][k / 2] u32, xd / xs [T K][k / 256].
 // One warp per (pick, 256-group); block 128.
-__device__ __forceinline__ void prep_one(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
+__device__ __forceinline__ void t16d_prep_one(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                      const unsigned char *__restrict__ base, int layer, int E, int K, int T, int role, int k, int n, int k2,
                                      uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
   const int lane = threadIdx.x & 31, wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = k / 256;
@@ -310,14 +310,14 @@ __device__ __forceinline__ void prep_one(const float *__restrict__ x, int xpp, c
 extern "C" __global__ void t16d_prep(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                      const unsigned char *__restrict__ base, int layer, int E, int K, int T, int role, int k, int n, int k2,
                                      uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
-  prep_one(x,xpp,sel,tab,base,layer,E,K,T,role,k,n,k2,xp,xd,xs);
+  t16d_prep_one(x,xpp,sel,tab,base,layer,E,K,T,role,k,n,k2,xp,xd,xs);
 }
 
 // One grid covers both roles. Separate scratch pointers also support carved prefill buffers.
-extern "C" __global__ void qe_prep_gu(const float *x, const int *sel, const ExpSlot *tab, const unsigned char *base,
+extern "C" __global__ void t16d_prep_gu(const float *x, const int *sel, const ExpSlot *tab, const unsigned char *base,
  int layer, int E, int K, int T, int k, int n, int k2, uint32_t *pg, float *dg, int *sg, uint32_t *pu, float *du, int *su) {
   const int u = blockIdx.y;
-  prep_one(x,0,sel,tab,base,layer,E,K,T,u,k,n,k2,u?pu:pg,u?du:dg,u?su:sg);
+  t16d_prep_one(x, 0, sel, tab, base, layer, E, K, T, u, k, n, k2, u ? pu : pg, u ? du : dg, u ? su : sg);
 }
 
 
@@ -499,38 +499,24 @@ T16D_GEMV(3)
 T16D_GEMV(4)
 T16D_GEMV(5)
 
-extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_3(const uint4 *pg, const float *dg, const int *sg,
- const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
- int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
-  const int u = blockIdx.y;
+// Use the same staged or plain body as the single-role entry points above.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  t16d_gemv_k<3>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#define T16D_GU_BODY t16d_gemv_k
 #else
-  t16d_gemv0_k<3>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#define T16D_GU_BODY t16d_gemv0_k
 #endif
-}
-
-extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_4(const uint4 *pg, const float *dg, const int *sg,
- const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
- int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
-  const int u = blockIdx.y;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  t16d_gemv_k<4>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
-#else
-  t16d_gemv0_k<4>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_5(const uint4 *pg, const float *dg, const int *sg,
- const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
- int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
-  const int u = blockIdx.y;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  t16d_gemv_k<5>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
-#else
-  t16d_gemv0_k<5>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
-#endif
-}
+#define T16D_GEMV_GU(K2)                                                                                                   \
+  extern "C" __global__ void __launch_bounds__(128) t16d_gemv_gu_##K2(const uint4 *pg, const float *dg, const int *sg,     \
+      const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,      \
+      int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {                                          \
+    const int u = blockIdx.y;                                                                                              \
+    T16D_GU_BODY<K2>(u ? pu : pg, u ? du : dg, u ? su : sg, sel, tab, base, layer, E, K, T, u, k, n, S, u ? up : g);       \
+  }
+T16D_GEMV_GU(3)
+T16D_GEMV_GU(4)
+T16D_GEMV_GU(5)
+#undef T16D_GEMV_GU
+#undef T16D_GU_BODY
 
 // h [T K][n] = bf16(silu(min(g, lim)) * clamp(u, +-lim) * w_j), g / u = had128(sum_s part) * svh. One warp per
 // (pick, 128-block); block 128.

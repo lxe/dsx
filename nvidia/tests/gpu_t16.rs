@@ -198,6 +198,7 @@ fn t16_decode_speed() {
 
 /// Bit pattern of the T16 decode output (run_device_fast) over the three layouts and T = 1 / 2 / 4, as one hash per
 /// case: kernel restructurings must leave it unchanged (compare the printed hashes before and after).
+/// Compare separate processes with DSX_T16_PAIR_GU=0 and 1 on SM80+ (only T=1 uses paired launches).
 /// cargo test --release --features cuda --test gpu_t16 -- --nocapture t16_decode_bits
 #[test]
 fn t16_decode_bits() {
