@@ -46,6 +46,8 @@ used a 256K context; changing `--ctx` changes available expert-cache memory and 
 | `DSX_PAR_ATTN`, `DSX_FUSE4` | off; `1` enables | parallel attention branch and closing hc_post fusion; below the gain threshold |
 | `DSX_ADAPT_EARLY` | off; `1` enables | earlier cache update; measured worse residency |
 | `DSX_ENGRAM_FP8` | off; `1` enables | convert F16 Engram **projections** to exact FP8 weights at load |
+| `DSX_INDEXER_COMPACT` | off; `1` enables | decode above 16,384 positions, score only the selected 2,048 blocks of 8 after candidate selection (32 × 128, ratio 1, top-512) |
+| `DSX_INDEXER_VEC` | off; `1` enables | vectorized Q/K loads for aligned 32 × 128 decode indexers, with or without compaction |
 | `DSX_ENGRAM_PERSIST` | off; `1` enables | persistent lookup-row gather threads; marginal measured gain |
 | `DSX_ENGRAM_PREFETCH` | enabled; `0` disables | prefill gathers every Engram layer's lookup rows for the chunk on a helper thread at chunk start; [receipts](../bench/results/2026-10-26-engram-prefetch/README.md) |
 | `DSX_T16_WARP_HAD`, `DSX_T16_SPECIALIZED_DQ` | off; `1` enables | exact prefill Hadamard and weight-expansion variants |

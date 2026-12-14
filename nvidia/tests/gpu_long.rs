@@ -36,6 +36,12 @@ fn decode_indexer() -> anyhow::Result<()> {
             g.kernel("indexer_score")?, (nb as u32, 1, 1), 256, 0,
             &[Arg::P(q.ptr), Arg::P(k.ptr), Arg::P(w.ptr), Arg::P(score.ptr), Arg::P(vis.ptr), Arg::I(n as i32), Arg::I(32), Arg::I(128)],
         )?;
+        let dense = g.alloc(n * 4)?;
+        g.launch(
+            g.kernel("indexer_score_vec")?, (nb as u32, 1, 1), 256, 0,
+            &[Arg::P(q.ptr), Arg::P(k.ptr), Arg::P(w.ptr), Arg::P(dense.ptr), Arg::P(vis.ptr), Arg::I(n as i32), Arg::I(32), Arg::I(128)],
+        )?;
+        assert_eq!(g.download::<u32>(score.ptr, n)?, g.download::<u32>(dense.ptr, n)?, "scores n={n}");
         tk.blocks(&g, &rows, 8, 2048, mask.ptr, nb, tmp.ptr)?;
         tk.topk(&g, &rows, 512, mask.ptr, nb, 8, pos.ptr, 512, tmp.ptr)?;
         let reference = g.download::<i32>(pos.ptr, 512)?;
@@ -43,12 +49,14 @@ fn decode_indexer() -> anyhow::Result<()> {
         let kept: Vec<_> = g.download::<u8>(mask.ptr, nb)?.into_iter().enumerate().filter_map(|(i, b)| (b != 0).then_some(i as i32)).collect();
         let selected: Vec<_> = g.download::<i32>(ids.ptr, 2048)?.into_iter().filter(|&i| i != -1).collect();
         assert_eq!(kept, selected, "block IDs n={n}");
-        g.launch(
-            g.kernel("indexer_compact")?, (2048, 1, 1), 256, 0,
-            &[Arg::P(q.ptr), Arg::P(k.ptr), Arg::P(w.ptr), Arg::P(pairs.ptr), Arg::P(vis.ptr), Arg::I(n as i32), Arg::P(ids.ptr)],
-        )?;
-        tk.packed_positions(&g, pairs.ptr, 512, pos.ptr)?;
-        assert_eq!(reference, g.download::<i32>(pos.ptr, 512)?, "positions n={n}");
+        for kernel in ["indexer_compact", "indexer_compact_vec"] {
+            g.launch(
+                g.kernel(kernel)?, (2048, 1, 1), 256, 0,
+                &[Arg::P(q.ptr), Arg::P(k.ptr), Arg::P(w.ptr), Arg::P(pairs.ptr), Arg::P(vis.ptr), Arg::I(n as i32), Arg::P(ids.ptr)],
+            )?;
+            tk.packed_positions(&g, pairs.ptr, 512, pos.ptr)?;
+            assert_eq!(reference, g.download::<i32>(pos.ptr, 512)?, "{kernel} positions n={n}");
+        }
     }
     Ok(())
 }

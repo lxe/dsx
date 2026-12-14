@@ -175,6 +175,7 @@ pub struct GpuModel<'m> {
     topk: crate::topk::TopK,
     topk_scratch: Buf,
     keep: Buf,
+    vector_index: bool,
     compact_index: Option<(Buf, Buf)>, // decode block IDs and (key, position) pairs
     topk_k: usize,
     /// sync-free expert handoff (GGUF models): mapped exchange buffer, CPU worker thread, sequence base
@@ -340,7 +341,7 @@ pub struct Placement {
 }
 
 pub const KERNELS: &[&str] = &[
-    "indexer_compact",
+    "indexer_compact", "indexer_compact_vec", "indexer_score_vec",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
@@ -547,6 +548,7 @@ impl<'m> GpuModel<'m> {
             topk: crate::topk::TopK::new(&g)?,
             // shared by decode (1 row) and the prefill indexer (up to prefill::SUB rows per pass)
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
+            vector_index: std::env::var("DSX_INDEXER_VEC").as_deref() == Ok("1"),
             compact_index,
             keep: g.alloc_zeroed(max_ctx / c.cand_block + 64)?,
             topk_k: 0,
@@ -2147,10 +2149,11 @@ impl<'m> GpuModel<'m> {
         let end = (t + 1) / ratio;
         let nvis = self.tokp.ptr + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
+        let vector = self.vector_index && (nh, id) == (32, 128) && self.iq.ptr % 16 == 0 && kc % 8 == 0;
         let compact = self.compact_index.as_ref().filter(|_| end > crate::topk::CHUNK);
         if let Some((ids, pairs)) = compact.filter(|_| li > c.cand_layer) {
             self.g.launch(
-                self.k["indexer_compact"],
+                self.k[if vector { "indexer_compact_vec" } else { "indexer_compact" }],
                 (c.cand_blocks as u32, 1, 1),
                 256,
                 0,
@@ -2161,7 +2164,7 @@ impl<'m> GpuModel<'m> {
             return Ok(());
         }
         self.g.launch(
-            self.k["indexer_score"],
+            self.k[if vector { "indexer_score_vec" } else { "indexer_score" }],
             ((end as u32).div_ceil(8), 1, 1),
             256,
             0,
