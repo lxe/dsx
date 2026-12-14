@@ -268,7 +268,7 @@ __device__ __forceinline__ const unsigned char *t16_mat(const ExpSlot &s, const 
 
 // x: [T][k] (per token, xpp = 0) or [T K][k] (per pick, xpp = 1). Out: xp [T K][k / 2] u32, xd / xs [T K][k / 256].
 // One warp per (pick, 256-group); block 128.
-extern "C" __global__ void t16d_prep(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
+__device__ __forceinline__ void prep_one(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                      const unsigned char *__restrict__ base, int layer, int E, int K, int T, int role, int k, int n, int k2,
                                      uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
   const int lane = threadIdx.x & 31, wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = k / 256;
@@ -307,6 +307,19 @@ extern "C" __global__ void t16d_prep(const float *__restrict__ x, int xpp, const
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
   if (lane == 0) xd[(size_t)j * groups + gr] = m / 127.f, xs[(size_t)j * groups + gr] = sum;
 }
+extern "C" __global__ void t16d_prep(const float *__restrict__ x, int xpp, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
+                                     const unsigned char *__restrict__ base, int layer, int E, int K, int T, int role, int k, int n, int k2,
+                                     uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  prep_one(x,xpp,sel,tab,base,layer,E,K,T,role,k,n,k2,xp,xd,xs);
+}
+
+// One grid covers both roles. Separate scratch pointers also support carved prefill buffers.
+extern "C" __global__ void qe_prep_gu(const float *x, const int *sel, const ExpSlot *tab, const unsigned char *base,
+ int layer, int E, int K, int T, int k, int n, int k2, uint32_t *pg, float *dg, int *sg, uint32_t *pu, float *du, int *su) {
+  const int u = blockIdx.y;
+  prep_one(x,0,sel,tab,base,layer,E,K,T,u,k,n,k2,u?pu:pg,u?du:dg,u?su:sg);
+}
+
 
 __device__ __forceinline__ uint32_t t16_fsr(uint32_t lo, uint32_t hi, int s) { return (uint32_t)((((uint64_t)hi << 32) | lo) >> s); }
 __host__ __device__ constexpr int t16_hend(int K2, int t) { return K2 % 2 ? (t + 1) * (K2 / 2) + (t + 1) / 2 : (t + 1) * (K2 / 2); }
@@ -485,6 +498,39 @@ T16D_GEMV0(5)
 T16D_GEMV(3)
 T16D_GEMV(4)
 T16D_GEMV(5)
+
+extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_3(const uint4 *pg, const float *dg, const int *sg,
+ const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
+ int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
+  const int u = blockIdx.y;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  t16d_gemv_k<3>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#else
+  t16d_gemv0_k<3>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_4(const uint4 *pg, const float *dg, const int *sg,
+ const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
+ int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
+  const int u = blockIdx.y;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  t16d_gemv_k<4>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#else
+  t16d_gemv0_k<4>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128) qe_gemv_gu_5(const uint4 *pg, const float *dg, const int *sg,
+ const uint4 *pu, const float *du, const int *su, const int *sel, const ExpSlot *tab, const unsigned char *base,
+ int layer, int E, int K, int T, int k, int n, int S, float *g, float *up) {
+  const int u = blockIdx.y;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  t16d_gemv_k<5>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#else
+  t16d_gemv0_k<5>(u?pu:pg,u?du:dg,u?su:sg,sel,tab,base,layer,E,K,T,u,k,n,S,u?up:g);
+#endif
+}
 
 // h [T K][n] = bf16(silu(min(g, lim)) * clamp(u, +-lim) * w_j), g / u = had128(sum_s part) * svh. One warp per
 // (pick, 128-block); block 128.
