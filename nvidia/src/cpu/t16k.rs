@@ -561,7 +561,9 @@ macro_rules! t16_kernels {
             #[target_feature(enable = $feat)]
             pub unsafe fn gemv(m: &[u8], k2: usize, k: usize, n: usize, a: &Act, nb0: usize, nb1: usize, out: &mut [f32], g0: usize, g1: usize) {
                 unsafe {
-                    if $compact_k15 && k2 == 3 {
+                    // AVX2 already uses compact K1.5. Allow the VNNI paths to opt in.
+                    static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if k2 == 3 && ($compact_k15 || *COMPACT.get_or_init(|| std::env::var("DSX_T16_COMPACT_K15").as_deref() == Ok("1"))) {
                         gemv_k15(m, k, n, a, nb0, nb1, out, g0, g1);
                     } else {
                         gemv_generic(m, k2, k, n, a, nb0, nb1, out, g0, g1);
@@ -1245,8 +1247,20 @@ mod compact_tests {
     }
 
     #[test]
-    fn avx2_k15_compact_matches_generic_slices_and_group_splits() {
-        if !Isa::Avx2.supported() { return; }
+    fn k15_compact_matches_generic_slices_and_group_splits() {
+        for (isa, generic, compact) in [
+            (Isa::Avx2, avx2::gemv_generic as Generic, avx2::gemv_k15 as Compact),
+            (Isa::Vnni, vnni::gemv_generic as Generic, vnni::gemv_k15 as Compact),
+            (Isa::Vnni512, vnni512::gemv_generic as Generic, vnni512::gemv_k15 as Compact),
+        ] {
+            if isa.supported() { check_compact(generic, compact); }
+        }
+    }
+
+    type Generic = unsafe fn(&[u8], usize, usize, usize, &Act, usize, usize, &mut [f32], usize, usize);
+    type Compact = unsafe fn(&[u8], usize, usize, &Act, usize, usize, &mut [f32], usize, usize);
+
+    fn check_compact(generic: Generic, compact: Compact) {
         assert!(!same_bits(&[1.0], &[f32::from_bits(1.0f32.to_bits() ^ 1)]));
         let mut seed = 0xf597_a3bc_c5e2_174d;
         for (k, n) in [(256, 128), (512, 256), (2304, 128), (5120, 128)] {
@@ -1265,15 +1279,15 @@ mod compact_tests {
                     let mut want = vec![0.0; 16 * (nb1 - nb0)];
                     let mut got = want.clone();
                     unsafe {
-                        avx2::gemv_generic(&m, 3, k, n, &a, nb0, nb1, &mut want, 0, k / 256);
-                        avx2::gemv_k15(&m, k, n, &a, nb0, nb1, &mut got, 0, k / 256);
+                        generic(&m, 3, k, n, &a, nb0, nb1, &mut want, 0, k / 256);
+                        compact(&m, k, n, &a, nb0, nb1, &mut got, 0, k / 256);
                     }
                     assert!(same_bits(&want, &got), "k={k} mode={mode} columns={nb0}..{nb1}");
                     for split in 1..k / 256 {
                         got.fill(0.0);
                         unsafe {
-                            avx2::gemv_k15(&m, k, n, &a, nb0, nb1, &mut got, 0, split);
-                            avx2::gemv_k15(&m, k, n, &a, nb0, nb1, &mut got, split, k / 256);
+                            compact(&m, k, n, &a, nb0, nb1, &mut got, 0, split);
+                            compact(&m, k, n, &a, nb0, nb1, &mut got, split, k / 256);
                         }
                         assert!(same_bits(&want, &got), "k={k} mode={mode} split={split}");
                     }
