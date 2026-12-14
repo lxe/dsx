@@ -1956,10 +1956,10 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
 
 // gemv_q8r for at most TT tokens, with up to U of a lane's 16-byte loads issued before any is used: the same per-chunk
 // arithmetic in the same order, so outputs are bit-identical to gemv_q8r (bench/q8h_gemv.cu has the U > 1 variants).
-template <int TT, int U>
+template <int TT, int U, int WARPS = 4>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                               int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2009,6 +2009,11 @@ __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, con
 extern "C" __global__ void gemv_q8r1(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                      int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
   gemv_q8h_body<1, 1>(qs, x, y, rows, k, 1, ldx, ldy, d);
+}
+
+// Single-token wo_b for the 1017 Q8_0 layout. Sixteen warps per block, four loads in flight per lane.
+extern "C" __global__ void gemv_q8r1_ob(const int8_t *qs, const float *x, float *y, const __half *d) {
+  gemv_q8h_body<1, 4, 16>(qs, x, y, 5120, 8192, 1, 8192, 5120, d);
 }
 
 // decode o_b: gemv_q8r1, then hc_post (hc_post_mb with mixes) for each output element in the epilogue (rows = d).
@@ -2131,10 +2136,10 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8u(const int8_t *__restr
 }
 
 // Q8_0 repacked with grouped input: row r reads x + (r / rpg) * xgs (the block-diagonal wo_a in one launch)
-template <bool RND>
+template <bool RND, int WARPS = 4>
 __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                               int rows, int k, int rpg, int xgs, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2160,6 +2165,11 @@ extern "C" __global__ void gemv_q8g(const int8_t *__restrict__ qs, const float *
 extern "C" __global__ void gemv_q8g_bf(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                        int rows, int k, int rpg, int xgs, const __half *__restrict__ d) {
   gemv_q8g_body<true>(qs, x, y, rows, k, rpg, xgs, d);
+}
+
+// Single-token wo_a for eight groups of 1024 rows. Keep the fused bf16 rounding.
+extern "C" __global__ void gemv_q8g_bf_oa(const int8_t *qs, const float *x, float *y, const __half *d) {
+  gemv_q8g_body<true, 2>(qs, x, y, 8192, 4096, 1024, 4096, d);
 }
 
 // shared expert, one token: gate and up rows r (Q8_0 repacked) and swiglu into h[r], in one launch; each dot is
