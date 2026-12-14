@@ -1370,6 +1370,29 @@ extern "C" __global__ void signal_host(volatile uint32_t *flag, uint32_t v) {
 
 #include "topk.cuh"
 
+// Decode after candidate selection. One CTA per kept block, one warp per position.
+// Preserve original position order for ties. Pad discarded blocks and the final tail with -inf.
+extern "C" __global__ void indexer_compact(const float *q, const __nv_bfloat16 *k, const float *w,
+                                           uint2 *pairs, const int *vis, int n, const int *ids) {
+  int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  int bid = ids[blockIdx.x], s = bid * 8 + warp;
+  bool valid = bid >= 0 && s < n && s < *vis;
+  float tot = -INFINITY;
+  if (valid) {
+    const __nv_bfloat16 *kr = k + (size_t)s * 128 + lane * 4;
+    float kv[4];
+    for (int j = 0; j < 4; j++) kv[j] = __bfloat162float(kr[j]);
+    tot = 0.f;
+#pragma unroll 4
+    for (int h = 0; h < 32; h++) {
+      const float *v = q + h * 128 + lane * 4;
+      float d = v[0] * kv[0] + v[1] * kv[1] + v[2] * kv[2] + v[3] * kv[3];
+      tot += fmaxf(warp_sum(d), 0.f) * w[h];
+    }
+  }
+  if (lane == 0) pairs[blockIdx.x * 8 + warp] = make_uint2(tk_key(tot), valid ? s : 0);
+}
+
 // h = bf16(silu(min(g,lim)) * clamp(u,-lim,lim) * w), one token, scalar routing weight
 extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, int inter, float lim, float w) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;

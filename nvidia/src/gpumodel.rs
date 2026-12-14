@@ -175,6 +175,7 @@ pub struct GpuModel<'m> {
     topk: crate::topk::TopK,
     topk_scratch: Buf,
     keep: Buf,
+    compact_index: Option<(Buf, Buf)>, // decode block IDs and (key, position) pairs
     topk_k: usize,
     /// sync-free expert handoff (GGUF models): mapped exchange buffer, CPU worker thread, sequence base
     xch: Option<&'static crate::handoff::Xch>,
@@ -339,6 +340,7 @@ pub struct Placement {
 }
 
 pub const KERNELS: &[&str] = &[
+    "indexer_compact",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
@@ -380,6 +382,17 @@ impl<'m> GpuModel<'m> {
         }
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;
+        // The producer and every consumer must use the same position space.
+        let compact_index = if std::env::var("DSX_INDEXER_COMPACT").as_deref() == Ok("1")
+            && max_ctx > crate::topk::CHUNK
+            && (c.idx_heads, c.idx_dim, c.cand_block, c.cand_blocks, c.idx_topk) == (32, 128, 8, crate::topk::CHUNK / 8, 512)
+            && c.index_sources.contains(&c.cand_layer)
+            && c.index_sources.iter().filter(|&&i| i >= c.cand_layer).all(|&i| m.layers.get(i).is_some_and(|l| l.ratio == 1))
+        {
+            Some((g.alloc(c.cand_blocks * 4)?, g.alloc(crate::topk::CHUNK * 8)?))
+        } else {
+            None
+        };
         let dense_q6 = std::env::var_os("DSX_DENSE_Q6").is_some();
         let up = |w: &Mat| -> Result<DMat> {
             if w.ty == GType::Q8_0 && dense_q6 && w.cols % 256 == 0 {
@@ -534,6 +547,7 @@ impl<'m> GpuModel<'m> {
             topk: crate::topk::TopK::new(&g)?,
             // shared by decode (1 row) and the prefill indexer (up to prefill::SUB rows per pass)
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
+            compact_index,
             keep: g.alloc_zeroed(max_ctx / c.cand_block + 64)?,
             topk_k: 0,
             xch: None,
@@ -2133,6 +2147,19 @@ impl<'m> GpuModel<'m> {
         let end = (t + 1) / ratio;
         let nvis = self.tokp.ptr + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
+        let compact = self.compact_index.as_ref().filter(|_| end > crate::topk::CHUNK);
+        if let Some((ids, pairs)) = compact.filter(|_| li > c.cand_layer) {
+            self.g.launch(
+                self.k["indexer_compact"],
+                (c.cand_blocks as u32, 1, 1),
+                256,
+                0,
+                &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(pairs.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::P(ids.ptr)],
+            )?;
+            self.topk.packed_positions(&self.g, pairs.ptr, c.idx_topk, self.comp_idx.ptr)?;
+            self.topk_k = c.idx_topk;
+            return Ok(());
+        }
         self.g.launch(
             self.k["indexer_score"],
             ((end as u32).div_ceil(8), 1, 1),
@@ -2142,7 +2169,11 @@ impl<'m> GpuModel<'m> {
         )?;
         let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
         if li == c.cand_layer {
-            self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, self.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
+            if let Some((ids, _)) = compact {
+                self.topk.block_ids(&self.g, &rows, ids.ptr, self.topk_scratch.ptr)?;
+            } else {
+                self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, self.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
+            }
         }
         let mask = if li > c.cand_layer { self.keep.ptr } else { 0 };
         self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, self.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
