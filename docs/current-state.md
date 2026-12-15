@@ -52,6 +52,8 @@ used a 256K context; changing `--ctx` changes available expert-cache memory and 
 | `DSX_T16_FUSED_POST_GU` | off; `1` enables | combine T16 gate/up post-processing with SwiGLU |
 | `DSX_PREFILL_REUSE_BUFFERS` | off; `1` enables | share prefill query/output/scratch storage; saves ~1.91 GB at 8K |
 | `DSX_PREFILL_INDEXER_BF16` | `auto` | BF16 Tensor Core prefill scores through the candidate layer on SM80+ main GPUs with 32 heads of width 128 and 32-byte aligned keys. Empty or unset selects auto. `0` keeps standard scoring. `1` requests BF16 and warns for unsupported GPUs or shapes. FP32 accumulation can round differently near ties. Decode is unchanged. |
+| `DSX_PREFILL_FULL` | off | set to `1` to extend supported BF16 scoring to index layers after the candidate layer |
+| `DSX_PREFILL_PACK` | off | with full BF16 enabled, set to `1` to score only retained blocks in eligible V4.1 Flash tail batches above 16,384 visible keys. Falls back to dense scoring when the layout or scratch space is unsuitable. |
 | `DSX_PREFILL_CPU` | enabled; `0` disables | CPU assistance for short chunks |
 | `DSX_PREFILL_CPU_MAX_N` | 512 | maximum chunk size eligible for CPU assistance |
 | `DSX_ADAPT` | 8 | maximum adaptive expert replacements per token; `0` fixes residency |
