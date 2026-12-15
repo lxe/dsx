@@ -206,6 +206,7 @@ pub struct GpuModel<'m> {
     /// one-token Q8_0 GEMVs on gemv_q8r1 (DSX_Q8R1=0: gemv_q8r, for A/Bs)
     q8r1: bool,
     q8_output: bool,
+    q8_ob_post: bool,
     /// multi-token Q8_0 GEMVs (verify passes, drafts) on gemv_q8r4: with DSpark only (`draft` > 0), DSX_Q8R4=1/0 forces it
     q8r4: bool,
     /// one-token split-k GEMVs on the *_sk1 kernels (DSX_SK1=0: the generic ones, for A/Bs)
@@ -340,6 +341,7 @@ pub struct Placement {
 }
 
 pub const KERNELS: &[&str] = &[
+    "gemv_q8r1_ob_post",
     "gemv_q8g_bf_oa", "gemv_q8r1_ob",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
@@ -555,6 +557,7 @@ impl<'m> GpuModel<'m> {
             tier_sample: None,
             tev0: None,
             twait: None,
+            q8_ob_post: std::env::var("DSX_Q8_OB_POST").as_deref() == Ok("1"),
             q8_output: std::env::var("DSX_Q8_OUTPUT").as_deref() == Ok("1"),
             q8r1: std::env::var("DSX_Q8R1").map_or(true, |v| v != "0"),
             q8r4: std::env::var("DSX_Q8R4").map_or(draft > 0, |v| v != "0"),
@@ -2098,6 +2101,16 @@ impl<'m> GpuModel<'m> {
         if let Some(lo) = &lora {
             self.gemv(&l.o_b, self.r.ptr, self.a.ptr)?;
             return self.lora_add(&lo.wo_b, self.r.ptr, c.o_groups * c.o_lora, false, self.a.ptr, d, 1, looped::Z_WOB, lo.scale);
+        }
+        if self.q8_ob_post && self.q8r1 && ob.ty == GType::Q8_0 && ob.q8r && !ob.act_fp8
+            && (ob.rows, ob.cols, d) == (5120, 8192, 5120)
+        {
+            let (wp, sp, _) = ob.ptrs(0);
+            self.hc_join_main()?;
+            self.g.launch(self.k["gemv_q8r1_ob_post"], (5120 / 16, 1, 1), 512, 0,
+                &[Arg::P(wp), Arg::P(self.r.ptr), Arg::P(self.a.ptr), Arg::P(sp), Arg::P(self.h.ptr), Arg::P(self.mix_a.ptr)])?;
+            self.post_attn_done = true;
+            return Ok(());
         }
         if self.fuse4 && self.q8r1 && ob.ty == GType::Q8_0 && ob.q8r && !ob.act_fp8 && ob.rows >= 2048 && ob.rows == c.dim {
             let (wp, sp, _) = ob.ptrs(0);

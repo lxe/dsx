@@ -179,3 +179,9 @@ kill serving through memory pressure. Do not assume old protection settings stil
 Historical raw logs, third-party vendored docs and gauntlet task definitions are retained as records. They are not
 rewritten to look like current measurements. Public model cards and GitHub files change only when these edits are
 published; a local documentation commit does not update either service.
+
+### Optional Q8 single-token kernels
+
+`DSX_Q8_OB_POST=1` applies HC post-processing in the 5120 × 8192 output
+projection. It takes precedence over the OB paths in `DSX_FUSE4` and
+`DSX_Q8_OUTPUT` on compatible repacked Q8_0 inputs. Off by default.

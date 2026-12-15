@@ -1956,9 +1956,10 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
 
 // gemv_q8r for at most TT tokens, with up to U of a lane's 16-byte loads issued before any is used: the same per-chunk
 // arithmetic in the same order, so outputs are bit-identical to gemv_q8r (bench/q8h_gemv.cu has the U > 1 variants).
-template <int TT, int U, int WARPS = 4>
+template <int TT, int U, int WARPS = 4, bool POST = false>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
-                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d,
+                                              float *h = nullptr, const float *mixes = nullptr) {
   int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
@@ -2000,7 +2001,10 @@ __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, con
   for (int t = 0; t < TT; t++) {
     if (t < T) {
       float s = warp_sum(acc[t]);
-      if (lane == 0) y[(size_t)t * ldy + r] = s;
+      if (lane == 0) {
+        y[(size_t)t * ldy + r] = s;
+        if constexpr (POST) hc_post_elem(h, r, rows, mixes, s);
+      }
     }
   }
 }
@@ -2014,6 +2018,11 @@ extern "C" __global__ void gemv_q8r1(const int8_t *__restrict__ qs, const float 
 // Single-token wo_b for the 1017 Q8_0 layout. Sixteen warps per block, four loads in flight per lane.
 extern "C" __global__ void gemv_q8r1_ob(const int8_t *qs, const float *x, float *y, const __half *d) {
   gemv_q8h_body<1, 4, 16>(qs, x, y, 5120, 8192, 1, 8192, 5120, d);
+}
+
+extern "C" __global__ void gemv_q8r1_ob_post(const int8_t *qs, const float *x, float *y, const __half *d,
+                                             float *h, const float *mixes) {
+  gemv_q8h_body<1, 4, 16, true>(qs, x, y, 5120, 8192, 1, 8192, 5120, d, h, mixes);
 }
 
 // decode o_b: gemv_q8r1, then hc_post (hc_post_mb with mixes) for each output element in the epilogue (rows = d).

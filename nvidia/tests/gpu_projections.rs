@@ -41,3 +41,33 @@ fn q8_output_matches_generic_bits() {
         }
     }
 }
+
+fn q8_inputs(g: &Gpu, n: usize, k: usize, salt: usize) -> anyhow::Result<(Buf, Buf, Buf)> {
+    let w = g.upload(&(0..n * k).map(|i| ((i * 43 + i / 17 + salt) % 255) as i8).collect::<Vec<_>>())?;
+    let d = g.upload(&(0..n * k / 32).map(|i| half::f16::from_f32((1 + (i + salt) % 63) as f32 * 0.0003)).collect::<Vec<_>>())?;
+    let x = g.upload(&(0..k).map(|i| ((i * 37) % 91) as f32 * 0.01 - 0.4).collect::<Vec<_>>())?;
+    Ok((w, d, x))
+}
+
+#[test]
+fn q8_ob_post_matches_separate_kernels() -> anyhow::Result<()> {
+    let g = Gpu::new(0)?;
+    let (w, d, x) = q8_inputs(&g, 5120, 8192, 5)?;
+    let mix = g.upload(&(0..24).map(|i| (i as f32 - 9.) * 0.01).collect::<Vec<_>>())?;
+    let run = |fused| -> anyhow::Result<_> {
+        let h = g.upload(&(0..4 * 5120).map(|i| (i % 31) as f32 * 0.01).collect::<Vec<_>>())?;
+        let y = g.upload(&vec![f32::NAN; 5120])?;
+        let mut args = vec![Arg::P(w.ptr), Arg::P(x.ptr), Arg::P(y.ptr), Arg::P(d.ptr)];
+        if fused {
+            args.extend([Arg::P(h.ptr), Arg::P(mix.ptr)]);
+            g.launch(g.kernel("gemv_q8r1_ob_post")?, (320, 1, 1), 512, 0, &args)?;
+        } else {
+            g.launch(g.kernel("gemv_q8r1_ob")?, (320, 1, 1), 512, 0, &args)?;
+            g.launch(g.kernel("hc_post_mb")?, (20, 1, 1), 256, 0,
+                &[Arg::P(h.ptr), Arg::P(y.ptr), Arg::P(mix.ptr), Arg::I(5120)])?;
+        }
+        Ok((g.download::<u32>(y.ptr, 5120)?, g.download::<u32>(h.ptr, 4 * 5120)?))
+    };
+    assert!(run(false)? == run(true)?, "OB output or residual differs");
+    Ok(())
+}
