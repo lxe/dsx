@@ -57,6 +57,8 @@ pub struct RealEngineArgs {
     pub session_cache_gb: f64,
     /// periodic sparse prefix-anchor interval in prompt tokens (`0` = anchors off)
     pub prefix_anchor_tokens: usize,
+    /// Per-lineage cap within the existing host cache budget.
+    pub max_prefix_anchors: usize,
     /// checkpoint directory holding DSpark's `mtp.*` shards: speculative decoding (None = off)
     pub dspark: Option<PathBuf>,
 }
@@ -67,10 +69,6 @@ const PREFIX_CHECKPOINTS: usize = 8;
 
 /// Multi-session mode keeps the same number of prompt checkpoints per lineage, but they live in the host arena.
 const MAX_PROMPT_CHECKPOINTS: usize = 8;
-
-/// Bounded prefix anchors per lineage. At 16K tokens and ~5.6 MB per anchor this caps one lineage near 90 MB; the
-/// whole arena still obeys `--session-cache-gb`.
-const MAX_PREFIX_ANCHORS: usize = 16;
 
 /// Host slabs are committed lazily in this size, so a small cache never allocates the whole budget at startup.
 const SESSION_CACHE_SLAB_BYTES: usize = 256 << 20;
@@ -173,6 +171,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
             sessions_limit = args.cache_sessions,
             arena_budget_bytes = budget,
             prefix_anchor_tokens = anchors,
+            max_prefix_anchors = args.max_prefix_anchors,
             cache_context = fingerprint.describe(),
             "multi-session prefix cache"
         );
@@ -182,7 +181,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
             HostCacheArena::pinned(budget, SESSION_CACHE_SLAB_BYTES),
             anchors,
             MAX_PROMPT_CHECKPOINTS,
-            MAX_PREFIX_ANCHORS,
+            args.max_prefix_anchors,
         ))
     } else {
         None

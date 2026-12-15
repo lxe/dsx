@@ -67,7 +67,11 @@ correctness.
 | `--cache-sessions N > 1` | Host-backed full parked states, host-backed prompt checkpoints and prefix anchors; one lineage live in the `GpuModel`, every other retained lineage in the arena. |
 
 `--prefix-anchor-tokens 16384` sets the sparse anchor interval (`0` disables anchors). Anchors are only used in
-multi-session mode.
+multi-session mode. `--max-prefix-anchors` (or `DSX_MAX_PREFIX_ANCHORS`) limits anchors per lineage
+to 0–64, with 16 by default. The CLI takes precedence. Setting either interval or limit to zero disables
+anchor capture. With 4,096-token chunks, `--prefix-anchor-tokens 4096 --max-prefix-anchors 64` allows
+capture past 65,536 tokens. More anchors consume space in the same `--session-cache-gb` budget and may
+leave less room for other sessions.
 
 ## The three levels of cached state
 
@@ -149,7 +153,7 @@ Anchors are captured at prefill chunk boundaries:
   spacing is the interval plus at most one chunk;
 - anchors are captured only for input history, never for generated tokens; the prompt boundary is covered by the
   prompt checkpoint;
-- at most `MAX_PREFIX_ANCHORS` per lineage are kept; the earliest ones are the useful ones for a shared prefix, so
+- at most `--max-prefix-anchors` per lineage are kept; the earliest ones are the useful ones for a shared prefix, so
   capture stops when the cap is reached;
 - captured anchors are written straight into the host arena.
 

@@ -107,6 +107,10 @@ struct Cli {
     /// long system/tools prefix can replay only the divergent tail from an earlier anchor.
     #[arg(long, default_value_t = 16384)]
     prefix_anchor_tokens: usize,
+    /// Maximum prefix anchors per lineage in multi-session mode (0 disables anchors).
+    /// Increasing this uses more of the existing session cache budget.
+    #[arg(long, env = "DSX_MAX_PREFIX_ANCHORS", default_value_t = 16, value_parser = clap::value_parser!(u8).range(0..=64))]
+    max_prefix_anchors: u8,
     /// forget what automatic tiering learned for this model (usage, GPU and disk measurements, SSD buffer) and start
     /// from the shipped ranking; tiering itself needs no option (docs/tiering.md)
     #[arg(long)]
@@ -153,10 +157,11 @@ async fn main() -> Result<()> {
     }
     if cli.cache_sessions > 1 {
         tracing::info!(
-            "session cache: {} lineages, {:.1} GB host budget, prefix anchor every {} tokens",
+            "session cache: {} lineages, {:.1} GB host budget, prefix anchor every {} tokens, up to {} per lineage",
             cli.cache_sessions,
             cli.session_cache_gb,
-            cli.prefix_anchor_tokens
+            cli.prefix_anchor_tokens,
+            cli.max_prefix_anchors
         );
         // the cache's pinned slabs come on top of the expert arena: refuse a budget that cannot fit next to it
         let avail_gb = std::fs::read_to_string("/proc/meminfo")
@@ -230,6 +235,7 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
         cache_sessions: cli.cache_sessions,
         session_cache_gb: cli.session_cache_gb,
         prefix_anchor_tokens: cli.prefix_anchor_tokens,
+        max_prefix_anchors: usize::from(cli.max_prefix_anchors),
         dspark: cli.dspark.clone(),
     };
     EngineHandle::spawn(move || dsx::server::real::real_engine(&args))
@@ -238,4 +244,20 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
 #[cfg(not(feature = "cuda"))]
 fn real(_: &Cli) -> Result<EngineHandle> {
     anyhow::bail!("built without the cuda feature: only --mock is available")
+}
+
+#[test]
+fn prefix_anchor_limit() {
+    use clap::{CommandFactory, FromArgMatches};
+    // Ignore the invoking shell's setting when checking the default.
+    let mut matches = Cli::command().mut_arg("max_prefix_anchors", |arg| arg.env(None::<&str>))
+        .try_get_matches_from(["dsx-server"]).unwrap();
+    assert_eq!(Cli::from_arg_matches_mut(&mut matches).unwrap().max_prefix_anchors, 16);
+    for limit in [0, 1, 16, 32, 64] {
+        let cli = Cli::try_parse_from(["dsx-server", "--max-prefix-anchors", &limit.to_string()]).unwrap();
+        assert_eq!(cli.max_prefix_anchors, limit);
+    }
+    for value in ["-1", "65", "invalid"] {
+        assert!(Cli::try_parse_from(["dsx-server", "--max-prefix-anchors", value]).is_err());
+    }
 }
