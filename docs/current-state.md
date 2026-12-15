@@ -5,6 +5,17 @@ IQ4_NL Engram lookup table in one GGUF. The October 23, 2026 NVIDIA kernel integ
 its serving configuration. The October 25 prefill checkpoint adds opt-in kernels and buffer reuse, with an 8K-chunk serving profile.
 This page separates those runtime measurements from model-release quality scores and unfinished proposals.
 
+## Adaptive expert placement
+
+With adaptive placement and `--defer-rank 3`, try `DSX_ADAPT_DEFER_WEIGHT=0.25` to prioritize
+experts that would block the current layer on a CPU miss. During single-token decoding, the first
+three picks earn one point each in the short-term placement score and later picks earn 0.25 each,
+including picks already on GPU. The final visit, multi-token batches and runs without deferral
+use full credit. Values outside (0, 1] or missing values fall back to 1 (uniform scoring).
+
+This leaves routing, the deferral boundary and long-term tier statistics unchanged. Placement may
+change generated tokens. Compare both first requests and repeats on your workload.
+
 ## Model package
 
 | Component | Shipped representation |

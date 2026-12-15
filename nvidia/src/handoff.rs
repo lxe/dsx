@@ -64,6 +64,14 @@ pub fn defer() -> Option<usize> {
     *D.get_or_init(|| std::env::var("DSX_DEFER").ok().and_then(|v| v.parse().ok()))
 }
 
+fn adaptive_defer_weight(value: Option<&str>) -> f32 {
+    value.and_then(|s| s.parse::<f32>().ok()).filter(|&w| w > 0.0 && w <= 1.0).unwrap_or(1.0)
+}
+
+fn adaptive_pick_weight(defer_rank: Option<usize>, rank: usize, last: bool, weight: f32) -> f32 {
+    if !last && defer_rank.is_some_and(|r| rank >= r) { weight } else { 1.0 }
+}
+
 pub struct Xch {
     pub buf: HostBuf,
     pub dim: usize,
@@ -210,6 +218,10 @@ impl CpuWorker {
                 let mut cm = CpuMoe::new(Pool::new(&cpus, Duration::from_millis(50)));
                 let nl = m.cfg.n_layers;
                 let nv = visits.len();
+                let deferred_weight = adaptive_defer_weight(std::env::var("DSX_ADAPT_DEFER_WEIGHT").ok().as_deref());
+                if deferred_weight != 1.0 {
+                    eprintln!("adaptive: deferred score weight {deferred_weight}");
+                }
                 let d = m.cfg.dim;
                 let mut seq = 0u32;
                 let mut x = vec![0f32; d];
@@ -317,7 +329,11 @@ impl CpuWorker {
                         for j in 0..top_k {
                             let e = sel[t * top_k + j] as usize;
                             let a = &sc[l * ne + e];
-                            a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
+                            // Score both resident and offloaded picks by their cost if offloaded.
+                            // The final visit has no next layer to hide deferred CPU work.
+                            let credit = adaptive_pick_weight(defer_rank, j, vi + 1 == nv, deferred_weight);
+                            let score = f32::from_bits(a.load(Ordering::Relaxed)) + credit;
+                            a.store(score.to_bits(), Ordering::Relaxed);
                             pk[0].fetch_add(1, Ordering::Relaxed);
                             if !oc[l * ne + e].load(Ordering::Relaxed) {
                                 if let Some(tr) = tier {
@@ -414,6 +430,31 @@ impl Drop for CpuWorker {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::{adaptive_defer_weight, adaptive_pick_weight};
+
+    #[test]
+    fn adaptive_weight_validation() {
+        for input in [None, Some(""), Some("bad"), Some("NaN"), Some("inf"), Some("-1"), Some("0"), Some("1.1")] {
+            assert_eq!(adaptive_defer_weight(input), 1.0);
+        }
+        assert_eq!(adaptive_defer_weight(Some("0.25")), 0.25);
+        assert_eq!(adaptive_defer_weight(Some("1")), 1.0);
+    }
+
+    #[test]
+    fn adaptive_rank_and_visit_boundaries() {
+        for j in 0..6 {
+            let expected = if j < 3 { 1.0 } else { 0.25 };
+            assert_eq!(adaptive_pick_weight(Some(3), j, false, 0.25), expected);
+            assert_eq!(adaptive_pick_weight(Some(3), j, true, 0.25), 1.0);
+            assert_eq!(adaptive_pick_weight(None, j, false, 0.25), 1.0);
+            assert_eq!(adaptive_pick_weight(Some(3), j, false, 1.0), 1.0);
         }
     }
 }
