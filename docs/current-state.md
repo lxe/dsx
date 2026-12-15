@@ -185,3 +185,8 @@ published; a local documentation commit does not update either service.
 `DSX_Q8_OB_POST=1` applies HC post-processing in the 5120 × 8192 output
 projection. It takes precedence over the OB paths in `DSX_FUSE4` and
 `DSX_Q8_OUTPUT` on compatible repacked Q8_0 inputs. Off by default.
+
+`DSX_Q8_QB_ROTATE=1` combines the 32768 × 1280 query projection and RoPE
+for 512-wide heads with 64 rotary dimensions when fusion is enabled.
+It takes precedence over `DSX_QB_ROPE` on this shape. Off by default.
+Floating-point rounding in the rotation may affect token selection.

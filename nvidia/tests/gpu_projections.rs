@@ -71,3 +71,35 @@ fn q8_ob_post_matches_separate_kernels() -> anyhow::Result<()> {
     assert!(run(false)? == run(true)?, "OB output or residual differs");
     Ok(())
 }
+
+#[test]
+fn q8_qb_rotate_matches_separate_rope() -> anyhow::Result<()> {
+    let g = Gpu::new(0)?;
+    let (w, d, x) = q8_inputs(&g, 32768, 1280, 17)?;
+    let freq = g.upload(&(0..32).map(|i| 10000f32.powf(-(i as f32) / 32.)).collect::<Vec<_>>())?;
+    for pos in [0, 37, 32768, 131071] {
+        let a = g.upload(&vec![f32::NAN; 32768])?;
+        let b = g.upload(&vec![f32::NAN; 32768])?;
+        g.launch(g.kernel("gemv_q8r1")?, (8192, 1, 1), 128, 0,
+            &[Arg::P(w.ptr), Arg::P(x.ptr), Arg::P(a.ptr), Arg::I(32768), Arg::I(1280), Arg::I(1),
+              Arg::I(1280), Arg::I(32768), Arg::P(d.ptr)])?;
+        g.launch(g.kernel("rope")?, (1, 8, 1), 256, 0,
+            &[Arg::P(a.ptr), Arg::P(freq.ptr), Arg::I(64), Arg::I(512), Arg::I(64), Arg::I(32768), Arg::I(pos), Arg::I(0)])?;
+        g.launch(g.kernel("gemv_q8r1_rope_256")?, (4096, 1, 1), 256, 0,
+            &[Arg::P(w.ptr), Arg::P(x.ptr), Arg::P(b.ptr), Arg::I(32768), Arg::I(1280),
+              Arg::P(d.ptr), Arg::P(freq.ptr), Arg::I(512), Arg::I(64), Arg::I(pos)])?;
+        let reference = g.download::<f32>(a.ptr, 32768)?;
+        let actual = g.download::<f32>(b.ptr, 32768)?;
+        for (i, (&a, b)) in reference.iter().zip(actual).enumerate() {
+            assert!(a.is_finite() && b.is_finite());
+            if i % 512 < 448 || pos == 0 {
+                assert_eq!(a.to_bits(), b.to_bits(), "pos={pos}, row={i}");
+            } else {
+                // FMA contraction can differ. Bound the error by the scale of the rotated pair.
+                let scale = a.abs() + reference[i ^ 1].abs();
+                assert!((a - b).abs() <= 8. * f32::EPSILON * scale.max(1.), "pos={pos}, row={i}");
+            }
+        }
+    }
+    Ok(())
+}

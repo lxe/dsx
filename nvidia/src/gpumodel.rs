@@ -206,6 +206,7 @@ pub struct GpuModel<'m> {
     /// one-token Q8_0 GEMVs on gemv_q8r1 (DSX_Q8R1=0: gemv_q8r, for A/Bs)
     q8r1: bool,
     q8_output: bool,
+    q8_qb_rotate: bool,
     q8_ob_post: bool,
     /// multi-token Q8_0 GEMVs (verify passes, drafts) on gemv_q8r4: with DSpark only (`draft` > 0), DSX_Q8R4=1/0 forces it
     q8r4: bool,
@@ -342,6 +343,7 @@ pub struct Placement {
 
 pub const KERNELS: &[&str] = &[
     "gemv_q8r1_ob_post",
+    "gemv_q8r1_rope_256",
     "gemv_q8g_bf_oa", "gemv_q8r1_ob",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
@@ -558,6 +560,7 @@ impl<'m> GpuModel<'m> {
             tev0: None,
             twait: None,
             q8_ob_post: std::env::var("DSX_Q8_OB_POST").as_deref() == Ok("1"),
+            q8_qb_rotate: std::env::var("DSX_Q8_QB_ROTATE").as_deref() == Ok("1"),
             q8_output: std::env::var("DSX_Q8_OUTPUT").as_deref() == Ok("1"),
             q8r1: std::env::var("DSX_Q8R1").map_or(true, |v| v != "0"),
             q8r4: std::env::var("DSX_Q8R4").map_or(draft > 0, |v| v != "0"),
@@ -1968,10 +1971,12 @@ impl<'m> GpuModel<'m> {
         let qb = &l.q_b;
         // off by default (DSX_QB_ROPE=1): on sm_86 its rotation differs from rope by 1 ulp in ~700 of 4096 values
         // (bench/qb_rope.cu on the 3090; exact on the 5090), and window 35's adapt-0 KL moved 0.160876 -> 0.170395
-        if lora.is_none() && self.qb_rope && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
+        let rotate = self.q8_qb_rotate && (qb.rows, qb.cols, hd, c.rope_dim) == (32768, 1280, 512, 64);
+        if lora.is_none() && (rotate || self.qb_rope) && self.fuse3 && self.q8r1 && qb.ty == GType::Q8_0 && qb.q8r && !qb.act_fp8 && qb.rows >= 2048 && qb.rows % 4 == 0 && hd % 4 == 0 {
             let (wp, sp, _) = qb.ptrs(0);
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-            self.g.launch(self.k["gemv_q8r1_rope"], ((qb.rows / 4) as u32, 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
+            let (kernel, warps) = if rotate { ("gemv_q8r1_rope_256", 8) } else { ("gemv_q8r1_rope", 4) };
+            self.g.launch(self.k[kernel], (qb.rows as u32 / warps, 1, 1), 32 * warps, 0, &[Arg::P(wp), Arg::P(self.qr.ptr), Arg::P(self.q.ptr), Arg::I(qb.rows as i32), Arg::I(qb.cols as i32), Arg::P(sp), Arg::P(f.ptr), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
         } else {
             self.gemv(&l.q_b, self.qr.ptr, self.q.ptr)?;
             if let Some(lo) = &lora {
