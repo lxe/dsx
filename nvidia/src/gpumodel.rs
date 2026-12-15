@@ -869,7 +869,8 @@ impl<'m> GpuModel<'m> {
             gm.arena = arena;
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
-            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect()));
+            let walk = visits.iter().enumerate().map(|(vi, v)| (v.0, gm.flush_visit(vi))).collect();
+            gm.worker = Some(crate::handoff::CpuWorker::spawn_with_flushes(ms, xch, on_cpu, c.top_k, arena, walk));
             // tiering state is per process: only the first model's shape gets it (a second model, e.g. in a bench, runs without)
             let tier_ok = tier.is_some_and(|t| t.claim(c.n_layers, c.n_experts));
             if let (true, Some(tier), Some(path), Some((state, id, name))) = (tier_ok, tier, model_paths.first().cloned(), tier_state.clone()) {
@@ -1040,6 +1041,10 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    fn flush_visit(&self, vi: usize) -> bool {
+        vi + 1 == self.n_visits() || self.lp.as_ref().is_some_and(|g| g.flush(vi))
+    }
+
     /// Router, shared expert and the main GPU's resident experts here; CPU and aux GPUs through the exchange; no host
     /// sync.
     /// `x` [t][dim] in, `a` [t][dim] out (t <= 8).
@@ -1135,10 +1140,8 @@ impl<'m> GpuModel<'m> {
         }
         // the CPU's experts: this visit's (or, deferred, the previous visit's; the last visit, and with the loop adapter
         // the anchor and the end of each pass, wait for their own too: the residual there must be complete)
-        let nv = self.n_visits();
-        let flush = |v: usize| v + 1 == nv || self.lp.as_ref().is_some_and(|g| g.flush(v));
-        let last = flush(vi);
-        let carried = vi > 0 && !flush(vi - 1);
+        let last = self.flush_visit(vi);
+        let carried = vi > 0 && !self.flush_visit(vi - 1);
         self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
         let mut cpu_mask = 1;
         // one token, deferred: the injection and the 16-byte post-weights copy go into the combine launch (combine_post)
