@@ -1369,6 +1369,7 @@ extern "C" __global__ void signal_host(volatile uint32_t *flag, uint32_t v) {
 }
 
 #include "topk.cuh"
+#include "indexer_bf16.cuh"
 
 // h = bf16(silu(min(g,lim)) * clamp(u,-lim,lim) * w), one token, scalar routing weight
 extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, int inter, float lim, float w) {

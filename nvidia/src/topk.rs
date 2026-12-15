@@ -24,7 +24,7 @@ pub struct TopK {
 }
 
 /// Candidate blocks per row above which their keys are computed grid-wide first (topk_blockmax).
-const BMAX_SPLIT: usize = 4096;
+pub(crate) const BMAX_SPLIT: usize = 4096;
 
 /// Pairs per row of one ping-pong level buffer for selecting `kcap` of `m0` elements.
 fn level_pairs(m0: usize, kcap: usize) -> usize {
@@ -66,6 +66,13 @@ impl TopK {
         }
         let i = |v: usize| Arg::I(v as i32);
         g.launch(self.bmax, (nb.div_ceil(256) as u32, r.rows as u32, 1), 256, 0, &[Arg::P(r.scores), i(r.lds), Arg::P(r.ns), i(r.n_max), i(bs), Arg::P(scratch), i(nb)])?;
+        self.blocks_from_maxima(g, r, bs, nblocks, keep, ldk, scratch)
+    }
+
+    /// Consume the (key, block ID) pairs already written at the start of blocks_scratch.
+    pub fn blocks_from_maxima(&self, g: &Gpu, r: &Rows, bs: usize, nblocks: usize, keep: u64, ldk: usize, scratch: u64) -> Result<()> {
+        let nb = r.n_max.div_ceil(bs);
+        ensure!(nb > BMAX_SPLIT && ldk >= nb && scratch != 0);
         self.run(g, r, 2, scratch, nb, nblocks, bs, 0, 0, 2, 0, 0, keep, ldk, scratch + (r.rows * nb * 8) as u64)
     }
 

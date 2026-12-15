@@ -179,3 +179,12 @@ kill serving through memory pressure. Do not assume old protection settings stil
 Historical raw logs, third-party vendored docs and gauntlet task definitions are retained as records. They are not
 rewritten to look like current measurements. Public model cards and GitHub files change only when these edits are
 published; a local documentation commit does not update either service.
+
+### Optional BF16 indexer scoring (NVIDIA decode)
+
+Set `DSX_INDEXER_BF16=1` to use BF16 Tensor Core dot products with FP32 accumulation on SM80+
+through the candidate source layer. This path requires 32 heads, width 128 and 32-byte aligned keys.
+It also computes eight-position block maxima during scoring when the selector needs a separate
+block reduction. Later index layers and prefill are unchanged. The switch defaults to off.
+The query has already passed through fake FP4, but the MMA summation order can change close scores.
+Validate against your workload before relying on identical token selection.
