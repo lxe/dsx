@@ -180,11 +180,14 @@ Historical raw logs, third-party vendored docs and gauntlet task definitions are
 rewritten to look like current measurements. Public model cards and GitHub files change only when these edits are
 published; a local documentation commit does not update either service.
 
-### Optional BF16 indexer scoring (NVIDIA decode)
+### Automatic BF16 indexer scoring (NVIDIA decode)
 
-Set `DSX_INDEXER_BF16=1` to use BF16 Tensor Core dot products with FP32 accumulation on SM80+
-through the candidate source layer. This path requires 32 heads, width 128 and 32-byte aligned keys.
+The default `DSX_INDEXER_BF16=auto` uses BF16 Tensor Core dot products with FP32 accumulation
+through the candidate source layer on SM80 or newer main GPUs. An unset or empty value selects
+`auto`. Older main GPUs use standard scoring. Set `1` to request BF16 with a warning on older
+GPUs or `0` to retain standard scoring on all GPUs. BF16 requires 32 heads, width 128 and
+32-byte aligned keys.
 It also computes eight-position block maxima during scoring when the selector needs a separate
-block reduction. Later index layers and prefill are unchanged. The switch defaults to off.
+block reduction. Later index layers and prefill are unchanged.
 The query has already passed through fake FP4, but the MMA summation order can change close scores.
 Validate against your workload before relying on identical token selection.

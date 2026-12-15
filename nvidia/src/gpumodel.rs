@@ -351,6 +351,34 @@ fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
     g.upload(v)
 }
 
+// Decode runs on the selected main GPU, regardless of the auxiliary cards.
+fn decode_bf16_enabled(setting: Option<&str>, pre_sm80: bool) -> bool {
+    match setting {
+        Some("1") if pre_sm80 => {
+            eprintln!("DSX_INDEXER_BF16=1 requires SM80+, using standard decode scoring");
+            false
+        }
+        None | Some("" | "auto" | "1") => !pre_sm80,
+        Some("0") => false,
+        Some(_) => {
+            eprintln!("Expected DSX_INDEXER_BF16=0, 1 or auto, using standard decode scoring");
+            false
+        }
+    }
+}
+
+#[test]
+fn decode_bf16_selection() {
+    for old_gpu in [true, false] {
+        for setting in [Some("0"), Some("invalid")] {
+            assert!(!decode_bf16_enabled(setting, old_gpu));
+        }
+        for setting in [None, Some(""), Some("auto"), Some("1")] {
+            assert_eq!(decode_bf16_enabled(setting, old_gpu), !old_gpu);
+        }
+    }
+}
+
 impl<'m> GpuModel<'m> {
     pub fn new(m: &'m Model, ordinal: i32, max_ctx: usize) -> Result<GpuModel<'m>> {
         Self::with_placement(m, ordinal, max_ctx, Placement { gpu0_gb: 0.0, aux_gb: 0.0, arena_gb: 0.0, prefill_chunk: 0, rank: None })
@@ -537,7 +565,7 @@ impl<'m> GpuModel<'m> {
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
             keep: g.alloc_zeroed(max_ctx / c.cand_block + 64)?,
             topk_k: 0,
-            bf16_index: std::env::var("DSX_INDEXER_BF16").as_deref() == Ok("1"),
+            bf16_index: decode_bf16_enabled(std::env::var("DSX_INDEXER_BF16").ok().as_deref(), g.is_pre_sm80()),
             xch: None,
             worker: None,
             arena: None,
