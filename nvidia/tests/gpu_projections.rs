@@ -103,3 +103,24 @@ fn q8_qb_rotate_matches_separate_rope() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_q8_gu_matches_generic_bits() -> anyhow::Result<()> {
+    let g = Gpu::new(0)?;
+    let (gate, gs, x) = q8_inputs(&g, 2304, 5120, 27)?;
+    let (up, us, _) = q8_inputs(&g, 2304, 5120, 99)?;
+    for n in [2301u32, 2304] {
+        let run = |name: &str, warps: u32| -> anyhow::Result<_> {
+            let out = g.upload(&vec![f32::NAN; 2304])?;
+            g.launch(g.kernel(name)?, (n.div_ceil(warps), 1, 1), warps * 32, 0,
+                &[Arg::P(gate.ptr), Arg::P(gs.ptr), Arg::P(up.ptr), Arg::P(us.ptr), Arg::P(x.ptr),
+                  Arg::P(out.ptr), Arg::I(n as i32), Arg::I(5120), Arg::F(10.)])?;
+            g.download::<u32>(out.ptr, 2304)
+        };
+        let actual = run("gemv_q8r_gu_256", 8)?;
+        assert!(actual == run("gemv_q8r_gu", 4)?);
+        assert!(actual[..n as usize].iter().all(|&v| f32::from_bits(v).is_finite()));
+        assert!(actual[n as usize..].iter().all(|&v| f32::from_bits(v).is_nan()));
+    }
+    Ok(())
+}

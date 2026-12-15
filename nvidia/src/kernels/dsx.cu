@@ -2200,10 +2200,11 @@ extern "C" __global__ void gemv_q8g_bf_oa(const int8_t *qs, const float *x, floa
 
 // shared expert, one token: gate and up rows r (Q8_0 repacked) and swiglu into h[r], in one launch; each dot is
 // gemv_q8r1's, the swiglu is swiglu's (w = 1): bit-identical to the three launches. grid ceil(inter / 4), block 128.
-extern "C" __global__ void gemv_q8r_gu(const int8_t *__restrict__ gq, const __half *__restrict__ gd, const int8_t *__restrict__ uq,
+template <int WARPS>
+__device__ __forceinline__ void q8_shared_gu_body(const int8_t *__restrict__ gq, const __half *__restrict__ gd, const int8_t *__restrict__ uq,
                                        const __half *__restrict__ ud, const float *__restrict__ x, float *__restrict__ h,
                                        int inter, int k, float lim) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= inter) return;
   float acc[2] = {0.f, 0.f};
 #pragma unroll
@@ -2229,6 +2230,18 @@ extern "C" __global__ void gemv_q8r_gu(const int8_t *__restrict__ gq, const __ha
     float uv = fminf(fmaxf(u, -lim), lim);
     h[r] = bf16r(gv / (1.f + expf(-gv)) * uv * 1.f);
   }
+}
+
+extern "C" __global__ void gemv_q8r_gu(const int8_t *__restrict__ gq, const __half *__restrict__ gd, const int8_t *__restrict__ uq,
+                                       const __half *__restrict__ ud, const float *__restrict__ x, float *__restrict__ h,
+                                       int inter, int k, float lim) {
+  q8_shared_gu_body<4>(gq, gd, uq, ud, x, h, inter, k, lim);
+}
+
+extern "C" __global__ void gemv_q8r_gu_256(const int8_t *__restrict__ gq, const __half *__restrict__ gd, const int8_t *__restrict__ uq,
+                                       const __half *__restrict__ ud, const float *__restrict__ x, float *__restrict__ h,
+                                       int inter, int k, float lim) {
+  q8_shared_gu_body<8>(gq, gd, uq, ud, x, h, inter, 5120, lim);
 }
 
 // multi-block hc_pre / hc_post for one token: grid ceil(d/256)

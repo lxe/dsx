@@ -206,6 +206,7 @@ pub struct GpuModel<'m> {
     /// one-token Q8_0 GEMVs on gemv_q8r1 (DSX_Q8R1=0: gemv_q8r, for A/Bs)
     q8r1: bool,
     q8_output: bool,
+    q8_shared_gu: bool,
     q8_qb_rotate: bool,
     q8_ob_post: bool,
     /// multi-token Q8_0 GEMVs (verify passes, drafts) on gemv_q8r4: with DSpark only (`draft` > 0), DSX_Q8R4=1/0 forces it
@@ -344,6 +345,7 @@ pub struct Placement {
 pub const KERNELS: &[&str] = &[
     "gemv_q8r1_ob_post",
     "gemv_q8r1_rope_256",
+    "gemv_q8r_gu_256",
     "gemv_q8g_bf_oa", "gemv_q8r1_ob",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
@@ -561,6 +563,7 @@ impl<'m> GpuModel<'m> {
             twait: None,
             q8_ob_post: std::env::var("DSX_Q8_OB_POST").as_deref() == Ok("1"),
             q8_qb_rotate: std::env::var("DSX_Q8_QB_ROTATE").as_deref() == Ok("1"),
+            q8_shared_gu: std::env::var("DSX_Q8_SHARED_GU").as_deref() == Ok("1"),
             q8_output: std::env::var("DSX_Q8_OUTPUT").as_deref() == Ok("1"),
             q8r1: std::env::var("DSX_Q8R1").map_or(true, |v| v != "0"),
             q8r4: std::env::var("DSX_Q8R4").map_or(draft > 0, |v| v != "0"),
@@ -1122,7 +1125,9 @@ impl<'m> GpuModel<'m> {
         let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
         if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
             let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
-            self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+            let specialized = self.q8_shared_gu && l.sh_gate.cols == 5120 && l.sh_up.cols == 5120;
+            let (kernel, warps) = if specialized { ("gemv_q8r_gu_256", 8) } else { ("gemv_q8r_gu", 4) };
+            self.g.launch(self.k[kernel], ((inter as u32).div_ceil(warps), 1, 1), 32 * warps, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
         } else {
             self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
             self.gemv_t(&l.sh_up, x, u_ptr, t)?;

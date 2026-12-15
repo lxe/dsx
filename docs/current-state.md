@@ -190,3 +190,7 @@ projection. It takes precedence over the OB paths in `DSX_FUSE4` and
 for 512-wide heads with 64 rotary dimensions when fusion is enabled.
 It takes precedence over `DSX_QB_ROPE` on this shape. Off by default.
 Floating-point rounding in the rotation may affect token selection.
+
+`DSX_Q8_SHARED_GU=1` runs the fused Q8 shared expert gate/up and SwiGLU
+kernel with eight warps for 5120 input columns. Other widths keep the
+four-warp kernel. Off by default.
