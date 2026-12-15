@@ -177,6 +177,7 @@ pub struct GpuModel<'m> {
     keep: Buf,
     topk_k: usize,
     bf16_index: bool,
+    parallel_tail: bool,
     /// sync-free expert handoff (GGUF models): mapped exchange buffer, CPU worker thread, sequence base
     xch: Option<&'static crate::handoff::Xch>,
     worker: Option<crate::handoff::CpuWorker>,
@@ -341,7 +342,7 @@ pub struct Placement {
 
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "indexer_score_bf16", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "indexer_score_bf16", "indexer_score_bf16_parallel", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
@@ -565,6 +566,7 @@ impl<'m> GpuModel<'m> {
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
             keep: g.alloc_zeroed(max_ctx / c.cand_block + 64)?,
             topk_k: 0,
+            parallel_tail: std::env::var("DSX_INDEXER_PARALLEL_TAIL").as_deref() == Ok("1"),
             bf16_index: decode_bf16_enabled(std::env::var("DSX_INDEXER_BF16").ok().as_deref(), g.is_pre_sm80()),
             xch: None,
             worker: None,
@@ -2167,9 +2169,15 @@ impl<'m> GpuModel<'m> {
         let fused = bf16 && li == c.cand_layer && c.cand_block == 8 && end.div_ceil(8) > crate::topk::BMAX_SPLIT;
         if bf16 {
             let maxima = if fused { self.topk_scratch.ptr } else { 0 };
+            let (kernel, blocks) = if self.parallel_tail && end >= 16384 {
+                // Full tiles use four warps per block. Reserve a separate block for any partial tile.
+                ("indexer_score_bf16_parallel", (end & !15).div_ceil(64) + usize::from(end % 16 != 0))
+            } else {
+                ("indexer_score_bf16", end.div_ceil(64))
+            };
             self.g.launch(
-                self.k["indexer_score_bf16"],
-                ((end as u32).div_ceil(64), 1, 1),
+                self.k[kernel],
+                (blocks as u32, 1, 1),
                 128,
                 0,
                 &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::P(maxima)],

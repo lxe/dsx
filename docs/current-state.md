@@ -191,3 +191,7 @@ It also computes eight-position block maxima during scoring when the selector ne
 block reduction. Later index layers and prefill are unchanged.
 The query has already passed through fake FP4, but the MMA summation order can change close scores.
 Validate against your workload before relying on identical token selection.
+
+Set `DSX_INDEXER_PARALLEL_TAIL=1` to opt into padded WMMA scratch and parallel
+scoring of a partial tile on the BF16 decode path with at least 16,384 keys.
+Four warps share the last 1–15 keys. This has no effect when BF16 is disabled.
