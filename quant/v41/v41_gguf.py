@@ -56,8 +56,12 @@ import v41_gguf_meta as MD  # noqa: E402
 
 MAIN = os.environ.get("V41_MODEL", os.path.expanduser("~/ai/ds41/fp8-1017"))
 DIRS = [MAIN]
-NAME = "DeepSeek V4.1 Flash 1017 (ds41-102 quant)"
-URL = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+# The official releases have identical config.json and tokenizer.json. The index
+# distinguishes them even in a directory named 'model'; it doesn't verify weights.
+INDEX_RELEASES = {
+    "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8": "1017",
+    "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e": "1214",
+}
 ROLES = (("gate", "w1"), ("up", "w3"), ("down", "w2"))
 ENGRAM_ROW = 264
 ALIGN = MD.GGUF_ALIGNMENT
@@ -72,12 +76,26 @@ def log(*a):
 
 
 # ================================================================== source shards
+def source_identity(index_sha256, release=None):
+    detected = INDEX_RELEASES.get(index_sha256)
+    if detected and release and detected != release:
+        raise ValueError(f"--source-release {release} conflicts with the official {detected} index")
+    release = detected or release
+    if not release:
+        raise ValueError("unrecognized checkpoint index; specify --source-release 1017 or 1214")
+    name = f"DeepSeek V4.1 Flash {release}" + (" (ds41-102 quant)" if release == "1017" else "")
+    return name, f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{release}"
+
+
 class Source:
     """The HF checkpoint: header lookups and pread()s by tensor name, FP8 / FP4 dequantization."""
 
     def __init__(self, dirs=DIRS):
         self.dirs = dirs
-        self.wm = json.load(open(os.path.join(dirs[0], "model.safetensors.index.json")))["weight_map"]
+        with open(os.path.join(dirs[0], "model.safetensors.index.json"), "rb") as f:
+            index = f.read()
+        self.index_sha256 = hashlib.sha256(index).hexdigest()
+        self.wm = json.loads(index)["weight_map"]
         self.hdr, self.fds = {}, {}
         self._fp8 = None
 
@@ -206,8 +224,12 @@ def build_plan(cfg, src, types_of, layers, engram=True, engram_rows=None):
         if sh != list(shape) or (dtype and dt != dtype):
             raise ValueError(f"{name}: {dt} {sh}, expected {dtype} {list(shape)}")
         claimed.add(name)
-        if dt in ("I8", "F8_E4M3"):
-            claimed.add(name.removesuffix(".weight") + ".scale")
+        # Check scales even for in-place expert holes, where f32() never runs.
+        # Engram's row-wise FP8 layout is checked separately below.
+        if dt in ("I8", "F8_E4M3") and not name.endswith(".engram.embed.weight"):
+            rows, cols = shape
+            blocks = (rows, cols * 2 // 32) if dt == "I8" else ((rows + 31) // 32, (cols + 31) // 32)
+            claim(name.removesuffix(".weight") + ".scale", blocks, "F8_E8M0")
 
     def regular(name, source, shape, qtype):
         claim(source, shape)
@@ -645,6 +667,8 @@ def parse_layers(s, n):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out")
+    ap.add_argument("--source-release", choices=INDEX_RELEASES.values(),
+                    help="checkpoint release for repacked sources (auto-detected for official indexes)")
     ap.add_argument("--verify")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--experts")
@@ -676,13 +700,18 @@ def main():
         sys.exit(1 if bad else 0)
     if not a.out:
         ap.error("--out or --verify")
+    try:
+        name, url = source_identity(src.index_sha256, a.source_release)
+    except ValueError as exc:
+        ap.error(str(exc))
+    log(f"source: {url}")
     plan, disk, claimed = build_plan(cfg, src, provider.types, layers, not a.no_engram, a.engram_rows)
     if a.layers is None:
         omitted = {n for n in src.wm if n.startswith(("mtp.", "vision.", "aligner.", "image_"))}
         rest = set(src.wm) - claimed - omitted
         if rest:
             raise ValueError(f"unclaimed source tensors: {sorted(rest)[:10]}")
-    _, records = MD.metadata(MAIN, NAME, URL)
+    _, records = MD.metadata(MAIN, name, url)
     counts = {}
     for t in plan:
         if t.kind == "experts" and t.role != "up":
