@@ -59,6 +59,21 @@ cached keys, saved logits and Engram histories) against the budget, and the aren
 it, so free space inside slabs cannot hide overshoot. Eviction only changes latency/hit rate; it never changes
 correctness.
 
+## Recovering a shared prefix under memory pressure
+
+Set `DSX_RECOVER_PREFIX=1` to opt in on the NVIDIA multi-session path. The default is off.
+If a park allocation hits the arena budget before GPU copies start, the server can evict the oldest
+eligible inactive session and retry. Each attempt protects the current session and any source needed
+by the incoming request. This can reduce hits for other conversations. The configured budget stays fixed.
+
+If the active session itself supplied a valid prefix anchor and its old branch cannot be retained,
+the server can rewind the live GPU state and replace the discarded tail with the incoming one.
+Later requests for the old tail may need to recompute it. A host anchor alone is insufficient
+to restore a lost GPU sequence. Copy errors retain the existing cold fallback.
+
+Look for `retry park after arena pressure` and `reusing active prefix after park failure` in
+the server log. Compare `raw_lcp`, `usable_start` and `replayed_tokens` on the affected requests.
+
 ## Modes
 
 | Mode | Behaviour |

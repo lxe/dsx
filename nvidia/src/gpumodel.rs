@@ -2974,7 +2974,7 @@ impl GpuModel<'_> {
         };
         let rings = match arena.allocate(ring_total) {
             Ok(e) => e,
-            Err(e) => return Err(anyhow::anyhow!("{e}")),
+            Err(e) => return Err(anyhow::Error::new(e)),
         };
         bytes += rings.len();
         let states = if state_total > 0 {
@@ -2985,7 +2985,7 @@ impl GpuModel<'_> {
                 }
                 Err(e) => {
                     cleanup(arena, rings, None, vec![], vec![]);
-                    return Err(anyhow::anyhow!("{e}"));
+                    return Err(anyhow::Error::new(e));
                 }
             }
         } else {
@@ -3004,7 +3004,7 @@ impl GpuModel<'_> {
                     }
                     Err(e) => {
                         cleanup(arena, rings, states, comp, idx);
-                        return Err(anyhow::anyhow!("{e}"));
+                        return Err(anyhow::Error::new(e));
                     }
                 }
             } else {
@@ -3019,7 +3019,7 @@ impl GpuModel<'_> {
                     Err(e) => {
                         comp.push(c);
                         cleanup(arena, rings, states, comp, idx);
-                        return Err(anyhow::anyhow!("{e}"));
+                        return Err(anyhow::Error::new(e));
                     }
                 }
             } else {
