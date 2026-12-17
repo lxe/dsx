@@ -123,7 +123,8 @@ def metadata(hf_dir, name, source_url):
     tokenizer = Tokenizer.from_file(os.path.join(hf_dir, "tokenizer.json"))
     layout = engram_layout(text, tokenizer)
     with open(os.path.join(hf_dir, "tokenizer.json"), "rb") as fp:
-        tok = json.load(fp)
+        tok_raw = fp.read()
+    tok = json.loads(tok_raw)
     if tok["model"]["type"] != "BPE":
         raise ValueError("unsupported tokenizer")
     # special tokens are in both the BPE vocabulary and added_tokens; the parsed ID table resolves the overlap
@@ -139,6 +140,7 @@ def metadata(hf_dir, name, source_url):
         kv_string("general.source.url", source_url),
         kv_u32("general.alignment", GGUF_ALIGNMENT),
         kv_string("deepseek41.config", json.dumps(config, sort_keys=True, separators=(",", ":"))),
+        kv_string("dsx.tokenizer_json", tok_raw.decode("utf-8")),
         kv_string("deepseek41.engram.encoding", "e4m3_e8m0_32_row264"),
         kv_u32_array("deepseek41.engram.layer_ids", layout["layers"]),
         kv_u32_array("deepseek41.engram.rows", layout["rows"]),
