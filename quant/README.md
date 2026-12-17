@@ -6,7 +6,25 @@ The default model uses T16 v1, quantized with the patched ExLlamaV3 pipeline in 
 and decodes them. Pod scripts in this directory create billable resources and are not part of ordinary inference;
 old budgets and completed-run scripts are historical records, not standing authorization.
 
-The sections below document the older dsx-2bit v4b scalar pipeline and its rental tools.
+## Flash-1214: T16 base export (experimental)
+
+`v41/v41_gguf.py` identifies the official Flash-1017 and [Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
+indexes by SHA-256 for `general.name` and `general.source.url`. Their configs and tokenizers are byte-identical;
+the index identifies the layout, **not** the weights. For a rewritten index, specify `--source-release 1017` or
+`--source-release 1214`. Keep the verified shard `.ok` markers. From the repo root, check the plan without writing:
+
+```bash
+V41_MODEL=/path/to/Flash-1214 python3 quant/v41/v41_gguf.py --dry-run --out base.gguf \
+  --rtn q8_0 --experts-in-place --no-engram
+```
+
+Removing `--dry-run` creates an **incomplete** base with empty expert regions. Use 1214 calibration, T16 packs
+for every layer, a matching rank and the 1214 `per_layer_token_embd.weight` Engram table. Embed the source
+`tokenizer.json` with `dsx split --tokenizer-json` or pass `dsx-server --tokenizer`. The server uses
+`deepseek-recipe`, not the revised Jinja template. This checks export layout only, not inference quality,
+tool/image prompt parity, vision or DSpark. Validate the packed model against the same release before use.
+
+## Historical scalar pipeline
 
 How [DeepSeek-V4.1-Flash-1017-dsx-2bit](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-2bit) was made. Built on the V4.1 tools of
 [Xolotl](https://github.com/Indras-Mirror/Xolotl) (MIT, Niko1221 and the Strata contributors), commit `7375e305`.
