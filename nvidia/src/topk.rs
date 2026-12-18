@@ -69,6 +69,12 @@ impl TopK {
         self.run(g, r, 2, scratch, nb, nblocks, bs, 0, 0, 2, 0, 0, keep, ldk, scratch + (r.rows * nb * 8) as u64)
     }
 
+    /// One row of 2048 x 8 original-position pairs per query. Already sorted by position.
+    pub fn prefill_packed(&self, g: &Gpu, rows: usize, pairs: u64, pos: u64) -> Result<()> {
+        let r = Rows { scores: 0, lds: CHUNK, rows, ns: 0, n_max: CHUNK };
+        self.run(g, &r, 2, pairs, CHUNK, 512, 1, 0, 0, 1, pos, 512, 0, 0, 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(&self, g: &Gpu, r: &Rows, in_mode: i32, input: u64, m0: usize, kcap: usize, bs: usize, mask: u64, ldm: usize, out_mode: i32, pos: u64, ldp: usize, keep: u64, ldk: usize, scratch: u64) -> Result<()> {
         ensure!(kcap <= CHUNK / 2 && kcap > 0 && bs > 0 && r.n_max < i32::MAX as usize);

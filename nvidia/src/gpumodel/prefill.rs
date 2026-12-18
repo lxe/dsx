@@ -122,6 +122,9 @@ pub struct PrefillBufs {
     iq: Buf,
     iw: Buf,
     score: Buf,
+    bf16_score: Option<Kernel>,
+    full_bf16: bool,
+    packed_score: Option<(Kernel, Kernel)>,
     ns: Buf,
     compidx: Buf,
     keep: Buf,
@@ -318,6 +321,37 @@ fn stream_main_weight() -> f64 {
 
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
 
+fn prefill_bf16_enabled(setting: Option<&str>, pre_sm80: bool, heads: usize, dim: usize) -> bool {
+    let supported = !pre_sm80 && (heads, dim) == (32, 128);
+    match setting {
+        None | Some("" | "auto") => supported,
+        Some("0") => false,
+        Some("1") => {
+            if !supported {
+                eprintln!("DSX_PREFILL_INDEXER_BF16 requires SM80+ and 32 heads of width 128, using standard scoring");
+            }
+            supported
+        }
+        Some(_) => {
+            eprintln!("Expected DSX_PREFILL_INDEXER_BF16=auto, 0 or 1, using standard scoring");
+            false
+        }
+    }
+}
+
+#[test]
+fn prefill_bf16_selection() {
+    for setting in [None, Some(""), Some("auto"), Some("1")] {
+        assert!(prefill_bf16_enabled(setting, false, 32, 128));
+        assert!(!prefill_bf16_enabled(setting, true, 32, 128));
+        assert!(!prefill_bf16_enabled(setting, false, 16, 128));
+        assert!(!prefill_bf16_enabled(setting, false, 32, 64));
+    }
+    for setting in ["0", "invalid"] {
+        assert!(!prefill_bf16_enabled(Some(setting), false, 32, 128));
+    }
+}
+
 impl PrefillBufs {
     fn attn_out(&self) -> u64 { self.o.as_ref().map_or(self.q.ptr, |b| b.ptr) }
     fn tmp_ptr(&self) -> u64 { self.tmp.as_ref().map_or(self.q.ptr, |b| b.ptr) }
@@ -333,7 +367,24 @@ impl PrefillBufs {
         let max_w = (32768 * 1280).max(c.dim * 8192).max(25600 * 6144).max(c.n_experts * c.dim);
         let nb = max_ctx / c.cand_block + 1;
         let reuse = std::env::var("DSX_PREFILL_REUSE_BUFFERS").is_ok_and(|v| v == "1");
+        let setting = std::env::var("DSX_PREFILL_INDEXER_BF16").ok();
+        let bf16_score = if prefill_bf16_enabled(setting.as_deref(), g.is_pre_sm80(), c.idx_heads, c.idx_dim) {
+            Some(g.kernel("prefill_indexer_score_bf16")?)
+        } else {
+            None
+        };
+        let full_bf16 = bf16_score.is_some() && std::env::var("DSX_PREFILL_FULL").as_deref() == Ok("1");
+        let packed_score = if full_bf16
+            && std::env::var("DSX_PREFILL_PACK").as_deref() == Ok("1")
+            && (c.cand_layer, c.cand_block, c.cand_blocks, c.idx_topk) == (20, 8, 2048, 512)
+            && c.index_sources.as_slice() == [2, 8, 14, 20, 24, 28, 32, 36]
+        {
+            Some((g.kernel("pf_keep_ids")?, g.kernel("pf_packed_tc")?))
+        } else {
+            None
+        };
         Ok(PrefillBufs {
+            bf16_score, full_bf16, packed_score,
             tmax,
             h: f(tmax * c.hc * c.dim)?,
             x: f(tmax * c.dim)?,
@@ -1073,18 +1124,40 @@ impl GpuModel<'_> {
                 continue;
             }
             self.up(pb, pb.ns.ptr, &ns)?;
-            self.g.launch(
-                self.k["indexer_score"],
-                ((n_max as u32).div_ceil(8), rows as u32, 1),
-                256,
-                0,
-                &[Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc), Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32)],
-            )?;
+            let args = [
+                Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc),
+                Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(pb.score.ptr),
+                Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32),
+            ];
+            let out = pb.compidx.ptr + ((r0 + s0) * c.idx_topk * 4) as u64;
+            // The layer-20 masks are in keep_tail. Reuse keep for IDs and score for
+            // (key, original index) pairs only when both allocations are large enough.
+            let can_pack = li > c.cand_layer && ratio == 1 && ns[0] > 16384 && kc % 32 == 0
+                && pb.keep.bytes >= rows * 2048 * 4 && pb.score.bytes >= rows * 16384 * 8;
+            if let Some((compact, packed)) = pb.packed_score.filter(|_| can_pack) {
+                let mask = pb.keep_tail.ptr + ((r0 + s0 - keep0) * nbmax) as u64;
+                self.g.launch(compact, (rows as u32, 1, 1), 1024, 0, &[
+                    Arg::P(mask), Arg::I(nbmax as i32), Arg::P(pb.ns.ptr), Arg::P(pb.keep.ptr),
+                ])?;
+                self.g.launch(packed, (256, rows as u32, 1), 128, 0, &[
+                    Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc),
+                    Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(pb.score.ptr),
+                    Arg::P(pb.ns.ptr), Arg::P(pb.keep.ptr),
+                ])?;
+                self.topk.prefill_packed(&self.g, rows, pb.score.ptr, out)?;
+                continue;
+            }
+            if let Some(kernel) = pb.bf16_score.filter(|_| (li <= c.cand_layer || pb.full_bf16) && kc % 32 == 0) {
+                self.g.launch(kernel, ((n_max as u32).div_ceil(64), rows as u32, 1), 128, 0, &args[..6])?;
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| eprintln!("prefill indexer: BF16/FP32 GPU{} SM{} layer={li}", self.g.ordinal, self.g.arch));
+            } else {
+                self.g.launch(self.k["indexer_score"], ((n_max as u32).div_ceil(8), rows as u32, 1), 256, 0, &args)?;
+            }
             let rr = crate::topk::Rows { scores: pb.score.ptr, lds: n_max, rows, ns: pb.ns.ptr, n_max };
             // the top-k scratch is shared with decode: never let a pass write past it
             let need = crate::topk::TopK::topk_scratch(n_max, c.idx_topk, rows).max(if li == c.cand_layer { crate::topk::TopK::blocks_scratch(n_max, c.cand_block, c.cand_blocks, rows) } else { 0 });
             anyhow::ensure!(need <= self.topk_scratch.bytes, "top-k scratch: {need} bytes needed for {rows} rows of {n_max}, {} allocated", self.topk_scratch.bytes);
-            let out = pb.compidx.ptr + ((r0 + s0) * c.idx_topk * 4) as u64;
             if li == c.cand_layer {
                 self.topk.blocks(&self.g, &rr, c.cand_block, c.cand_blocks, pb.keep.ptr, nbmax, self.topk_scratch.ptr)?;
                 self.topk.topk(&self.g, &rr, c.idx_topk, 0, nbmax, c.cand_block, out, c.idx_topk, self.topk_scratch.ptr)?;

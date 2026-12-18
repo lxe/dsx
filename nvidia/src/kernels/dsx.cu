@@ -826,6 +826,8 @@ extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k,
   if (lane == 0) sc[s] = tot;
 }
 
+#include "prefill_indexer.cuh"
+
 // ---------------------------------------------------------------- compressor (ratio 2 pooling)
 // kv_state/score_state: [ratio][hd] f32; writes pooled latent (bf16-rounded) into out. grid 1, block 512
 extern "C" __global__ void compress_pool(const float *kv_state, const float *score_state, float *out, int ratio, int hd) {
@@ -1369,6 +1371,7 @@ extern "C" __global__ void signal_host(volatile uint32_t *flag, uint32_t v) {
 }
 
 #include "topk.cuh"
+#include "prefill_pack.cuh"
 
 // h = bf16(silu(min(g,lim)) * clamp(u,-lim,lim) * w), one token, scalar routing weight
 extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, int inter, float lim, float w) {
