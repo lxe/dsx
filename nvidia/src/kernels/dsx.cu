@@ -1369,6 +1369,64 @@ extern "C" __global__ void signal_host(volatile uint32_t *flag, uint32_t v) {
 }
 
 #include "topk.cuh"
+#include "indexer_bf16.cuh"
+
+// Single-row decode for IH=32, ID=128. Keep the scalar path's arithmetic and warp reduction order.
+template<bool Vec>
+__device__ __forceinline__ float indexer_dot(const float *q, const __nv_bfloat16 *k, const float *w, int s) {
+  int lane = threadIdx.x % 32;
+  const __nv_bfloat16 *kr = k + (size_t)s * 128 + lane * 4;
+  float kv[4];
+  if constexpr (Vec) {
+    uint2 u = *(const uint2 *)kr;
+    kv[0] = __bfloat162float(__ushort_as_bfloat16(u.x));
+    kv[1] = __bfloat162float(__ushort_as_bfloat16(u.x >> 16));
+    kv[2] = __bfloat162float(__ushort_as_bfloat16(u.y));
+    kv[3] = __bfloat162float(__ushort_as_bfloat16(u.y >> 16));
+  } else {
+    for (int j = 0; j < 4; j++) kv[j] = __bfloat162float(kr[j]);
+  }
+  float tot = 0.f;
+#pragma unroll 4
+  for (int h = 0; h < 32; h++) {
+    const float *v = q + h * 128 + lane * 4;
+    float4 a;
+    if constexpr (Vec) a = *(const float4 *)v;
+    else a = make_float4(v[0], v[1], v[2], v[3]);
+    float d = a.x * kv[0] + a.y * kv[1] + a.z * kv[2] + a.w * kv[3];
+    tot += fmaxf(warp_sum(d), 0.f) * w[h];
+  }
+  return tot;
+}
+
+// Same launch signature as indexer_score, for decode only.
+extern "C" __global__ void indexer_score_vec(const float *q, const __nv_bfloat16 *k, const float *w,
+                                             float *score, const int *vis, int n, int, int) {
+  int s = blockIdx.x * 8 + threadIdx.x / 32;
+  if (s >= n) return;
+  float tot = s < *vis ? indexer_dot<true>(q, k, w, s) : -INFINITY;
+  if (threadIdx.x % 32 == 0) score[s] = tot;
+}
+
+// One CTA per kept block. Preserve position order for ties and pad discarded blocks and tails with -inf.
+template<bool Vec>
+__device__ __forceinline__ void compact_score(const float *q, const __nv_bfloat16 *k, const float *w,
+                                              uint2 *pairs, const int *vis, int n, const int *ids) {
+  int warp = threadIdx.x / 32, bid = ids[blockIdx.x], s = bid * 8 + warp;
+  bool valid = bid >= 0 && s < n && s < *vis;
+  float tot = valid ? indexer_dot<Vec>(q, k, w, s) : -INFINITY;
+  if (threadIdx.x % 32 == 0) pairs[blockIdx.x * 8 + warp] = make_uint2(tk_key(tot), valid ? s : 0);
+}
+
+extern "C" __global__ void indexer_compact(const float *q, const __nv_bfloat16 *k, const float *w,
+                                           uint2 *pairs, const int *vis, int n, const int *ids) {
+  compact_score<false>(q, k, w, pairs, vis, n, ids);
+}
+
+extern "C" __global__ void indexer_compact_vec(const float *q, const __nv_bfloat16 *k, const float *w,
+                                               uint2 *pairs, const int *vis, int n, const int *ids) {
+  compact_score<true>(q, k, w, pairs, vis, n, ids);
+}
 
 // h = bf16(silu(min(g,lim)) * clamp(u,-lim,lim) * w), one token, scalar routing weight
 extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, int inter, float lim, float w) {

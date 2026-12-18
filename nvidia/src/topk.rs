@@ -24,7 +24,7 @@ pub struct TopK {
 }
 
 /// Candidate blocks per row above which their keys are computed grid-wide first (topk_blockmax).
-const BMAX_SPLIT: usize = 4096;
+pub(crate) const BMAX_SPLIT: usize = 4096;
 
 /// Pairs per row of one ping-pong level buffer for selecting `kcap` of `m0` elements.
 fn level_pairs(m0: usize, kcap: usize) -> usize {
@@ -59,14 +59,50 @@ impl TopK {
     /// pinned to +inf; keeps the top min(nblocks, ceil(n/bs)) (ties: lower block first), dropping -inf blocks.
     /// Writes `keep[r * ldk + b]` = 1/0 for b < ceil(n/bs): the `mask` for `topk` on the later layers.
     pub fn blocks(&self, g: &Gpu, r: &Rows, bs: usize, nblocks: usize, keep: u64, ldk: usize, scratch: u64) -> Result<()> {
+        ensure!(ldk >= r.n_max.div_ceil(bs), "keep stride {ldk} < blocks");
+        self.select_blocks(g, r, bs, nblocks, keep, ldk, 0, scratch)
+    }
+
+    /// Same selection as blocks(), but emit ordered block IDs (-1 for discarded -inf slots).
+    pub fn block_ids(&self, g: &Gpu, r: &Rows, ids: u64, scratch: u64) -> Result<()> {
+        ensure!(r.rows == 1 && r.ns == 0);
+        self.select_blocks(g, r, 8, CHUNK / 8, 0, 0, ids, scratch)
+    }
+
+    /// One decode row of CHUNK (score key, original position) pairs in position order.
+    pub fn packed_positions(&self, g: &Gpu, pairs: u64, k: usize, pos: u64) -> Result<()> {
+        let r = Rows { scores: 0, lds: CHUNK, rows: 1, ns: 0, n_max: CHUNK };
+        self.run(g, &r, 2, pairs, CHUNK, k, 1, 0, 0, 1, pos, k, 0, 0, 0)
+    }
+
+    fn select_blocks(&self, g: &Gpu, r: &Rows, bs: usize, nblocks: usize, keep: u64, ldk: usize, ids: u64, scratch: u64) -> Result<()> {
         let nb = r.n_max.div_ceil(bs);
-        ensure!(ldk >= nb, "keep stride {ldk} < blocks");
+        let mode = if ids == 0 { 2 } else { 1 };
         if nb <= BMAX_SPLIT {
-            return self.run(g, r, 1, 0, nb, nblocks, bs, 0, 0, 2, 0, 0, keep, ldk, scratch);
+            return self.run(g, r, 1, 0, nb, nblocks, bs, 0, 0, mode, ids, nblocks, keep, ldk, scratch);
         }
         let i = |v: usize| Arg::I(v as i32);
         g.launch(self.bmax, (nb.div_ceil(256) as u32, r.rows as u32, 1), 256, 0, &[Arg::P(r.scores), i(r.lds), Arg::P(r.ns), i(r.n_max), i(bs), Arg::P(scratch), i(nb)])?;
-        self.run(g, r, 2, scratch, nb, nblocks, bs, 0, 0, 2, 0, 0, keep, ldk, scratch + (r.rows * nb * 8) as u64)
+        self.select_maxima(g, r, bs, nblocks, keep, ldk, ids, scratch)
+    }
+
+    /// Decode compact IDs directly from the BF16 scorer's fused block maxima.
+    pub fn block_ids_from_maxima(&self, g: &Gpu, r: &Rows, ids: u64, scratch: u64) -> Result<()> {
+        ensure!(r.rows == 1 && r.ns == 0 && ids != 0);
+        self.select_maxima(g, r, 8, CHUNK / 8, 0, 0, ids, scratch)
+    }
+
+    /// Consume the (key, block ID) pairs already written at the start of blocks_scratch.
+    pub fn blocks_from_maxima(&self, g: &Gpu, r: &Rows, bs: usize, nblocks: usize, keep: u64, ldk: usize, scratch: u64) -> Result<()> {
+        ensure!(ldk >= r.n_max.div_ceil(bs));
+        self.select_maxima(g, r, bs, nblocks, keep, ldk, 0, scratch)
+    }
+
+    fn select_maxima(&self, g: &Gpu, r: &Rows, bs: usize, nblocks: usize, keep: u64, ldk: usize, ids: u64, scratch: u64) -> Result<()> {
+        let nb = r.n_max.div_ceil(bs);
+        ensure!(nb > BMAX_SPLIT && scratch != 0);
+        let mode = if ids == 0 { 2 } else { 1 };
+        self.run(g, r, 2, scratch, nb, nblocks, bs, 0, 0, mode, ids, nblocks, keep, ldk, scratch + (r.rows * nb * 8) as u64)
     }
 
     #[allow(clippy::too_many_arguments)]
