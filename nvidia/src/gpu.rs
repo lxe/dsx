@@ -681,9 +681,10 @@ impl HostBuf {
     /// buffers over 4 GiB are registered in pieces of this size (from the start); a copy must not cross a piece
     /// boundary (cuMemcpyHtoDAsync: invalid argument), so callers lay their contents out within pieces
     pub const PIECE: usize = 2 << 30;
+    pub(crate) const ALIGN: usize = 2 << 20;
 
     pub fn new(bytes: usize) -> Result<HostBuf> {
-        let align = 2 << 20;
+        let align = Self::ALIGN;
         let size = bytes.div_ceil(align) * align;
         unsafe {
             let layout = std::alloc::Layout::from_size_align(size, align)?;

@@ -299,13 +299,18 @@ impl GpuExperts {
     /// Upload `which` (layer, expert) pairs into one device buffer on `g`, repacked for the fast kernels unless
     /// DSX_OLD_MOE is set.
     pub fn new(g: &Gpu, m: &Model, which: &[(usize, usize)]) -> Result<GpuExperts> {
+        Self::from_arena(g, m, which, None)
+    }
+
+    pub(crate) fn from_arena(g: &Gpu, m: &Model, which: &[(usize, usize)], arena: Option<&Arena>) -> Result<GpuExperts> {
         let c = &m.cfg;
         let cfg = ExpCfg { n_layers: c.n_layers, n_experts: c.n_experts, inter: c.inter, dim: c.dim, lim: c.swiglu_limit, rot: c.expert_rot.iter().enumerate().fold(0u64, |m, (l, &r)| m | ((r as u64) << l)) };
         let items: Vec<((usize, usize), RawExpert)> = which
             .iter()
             .map(|&(l, e)| {
                 let x = &m.layers[l].experts[e];
-                ((l, e), RawExpert { gate: x.gate.bytes(), up: x.up.bytes(), down: x.down.bytes(), gu: x.gate.ty, dn: x.down.ty })
+                let [gate, up, down] = arena.and_then(|a| a.get(l, e)).unwrap_or_else(|| [x.gate.bytes(), x.up.bytes(), x.down.bytes()]);
+                ((l, e), RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
             })
             .collect();
         Self::build(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none())
@@ -976,7 +981,50 @@ impl DirectReader {
     }
 }
 
+// Keep each expert inside a single host registration, including in the preflight size check.
+fn arena_offset(end: usize, size: usize) -> usize {
+    let piece = crate::gpu::HostBuf::PIECE;
+    if end % piece + size > piece { end.next_multiple_of(piece) } else { end }
+}
+
+fn full_arena_fits(sizes: impl Iterator<Item = usize>, cap: usize, room: u64) -> bool {
+    let bytes = sizes.fold(0, |end, size| arena_offset(end, size) + size);
+    bytes > 0 && bytes <= cap && bytes.next_multiple_of(crate::gpu::HostBuf::ALIGN) as u64 <= room
+}
+
+#[cfg(test)]
+mod arena_first_tests {
+    use super::*;
+
+    #[test]
+    fn full_budget_and_available_ram_are_both_required() {
+        let page = crate::gpu::HostBuf::ALIGN as u64;
+        assert!(full_arena_fits([1, 2].into_iter(), 3, page));
+        assert!(!full_arena_fits([1, 2].into_iter(), 2, page));
+        assert!(!full_arena_fits([1, 2].into_iter(), 3, page - 1));
+        assert!(!full_arena_fits([1].into_iter(), 1, 0));
+    }
+
+    #[test]
+    fn registration_padding_counts_toward_the_cap() {
+        let piece = crate::gpu::HostBuf::PIECE;
+        assert!(full_arena_fits([piece - 1, 1].into_iter(), piece, piece as u64));
+        assert!(!full_arena_fits([piece - 1, 2].into_iter(), piece + 1, u64::MAX));
+        assert!(full_arena_fits([piece - 1, 2].into_iter(), piece + 2, u64::MAX));
+    }
+}
+
 impl Arena {
+    pub(crate) fn fits(m: &Model, order: &[(usize, usize)], cap: usize) -> bool {
+        // The server separately checks its configured session budget before model load.
+        let reserve = 8_000_000_000;
+        let room = crate::tier::ram_headroom_with_reserves(reserve, reserve);
+        full_arena_fits(order.iter().map(|&(l, e)| {
+            let x = &m.layers[l].experts[e];
+            x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()
+        }), cap, room)
+    }
+
     /// Copy `which` experts (in that order) until `cap` bytes; returns the arena and the experts that did not fit.
     pub fn new(m: &Model, which: &[(usize, usize)], cap: usize) -> Result<(Arena, Vec<(usize, usize)>)> {
         let size = |l: usize, e: usize| {
@@ -986,11 +1034,9 @@ impl Arena {
         let mut take = vec![];
         let mut rest = vec![];
         let mut tot = 0usize;
-        let piece = crate::gpu::HostBuf::PIECE;
         for &(l, e) in which {
             let s = size(l, e);
-            // no expert crosses a registration piece of the buffer (copies of it would fail)
-            let off = if tot / piece != (tot + s - 1) / piece { (tot / piece + 1) * piece } else { tot };
+            let off = arena_offset(tot, s);
             if off + s <= cap {
                 take.push((l, e, off));
                 tot = off + s;
