@@ -1285,16 +1285,20 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
 
 /// Bytes the page cache may still take: min(MemAvailable − reserve, cgroup headroom − reserve).
 pub fn ram_headroom() -> u64 {
+    ram_headroom_with_reserves(MEM_RESERVE_BYTES, CGROUP_RESERVE_BYTES)
+}
+
+pub(crate) fn ram_headroom_with_reserves(host: u64, cgroup: u64) -> u64 {
     let avail = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|t| t.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map_or(0, |kb| kb * 1024);
-    let mut room = avail.saturating_sub(MEM_RESERVE_BYTES);
+    let mut room = avail.saturating_sub(host);
     if let Some(cg) = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned))) {
         let d = Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/'));
         let rd = |n: &str| std::fs::read_to_string(d.join(n)).ok().and_then(|s| s.trim().parse::<u64>().ok());
         if let (Some(max), Some(cur)) = (rd("memory.max"), rd("memory.current")) {
-            room = room.min(max.saturating_sub(cur).saturating_sub(CGROUP_RESERVE_BYTES));
+            room = room.min(max.saturating_sub(cur).saturating_sub(cgroup));
         }
     }
     room

@@ -39,6 +39,14 @@ expert stream), `DSX_STREAM_MAIN_W=x` (the main GPU's weight in that split, defa
 bonus for VRAM experts; changes the model's routing). Profiling: `DSX_EVPROF=1` (GPU event times per decode stage).
 Sensitivity: `DSX_NOISE=A-B:REL` (Gaussian noise on layers A..B's routed expert outputs in prefill).
 
+### Expert startup order
+
+With the CPU worker and adaptive GPU stores, dsx loads the pinned arena first when all experts fit
+in `--arena-gb` including registration padding and available RAM allows an 8 GB reserve. This also
+checks the process memory limit when exposed by cgroup v2. GPU stores upload from that same arena.
+Look for `arena: loading before GPU experts` at startup. Partial arenas and fixed GPU stores keep
+the GPU-first order. The configured arena budget stays unchanged.
+
 ## Layout
 
 Implementation filenames below are under `nvidia/src/`. The `../core/src/` entry points to the shared core from this README’s directory.

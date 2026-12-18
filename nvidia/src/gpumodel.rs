@@ -765,8 +765,33 @@ impl<'m> GpuModel<'m> {
         // GPUs by UUID (stable across CUDA_VISIBLE_DEVICES orders): tiering keeps its measurements per GPU
         let uuids: Vec<String> = std::iter::once(crate::gpu::uuid(ordinal)).chain(aux_g.iter().map(|a| crate::gpu::uuid(a.0.ordinal))).collect();
         let mut tier_stores: Vec<crate::tier::StoreInfo> = vec![];
+        let arena_cap = (pl.arena_gb * 1e9) as usize;
+        let arena_order = || rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+        let load_arena = |order: &[(usize, usize)]| -> Result<crate::experts::Arena> {
+            m.drop_page_cache();
+            let t = std::time::Instant::now();
+            let (a, rest) = crate::experts::Arena::new(m, order, arena_cap)?;
+            eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file", a.len(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len());
+            // If O_DIRECT was unavailable the arena filled through the mmap: evict those pages again now that the
+            // arena owns the bytes, before the server starts serving at near-full RAM.
+            m.drop_page_cache();
+            Ok(a)
+        };
+        let worker = gm.cpu_moe.is_some() && std::env::var_os("DSX_SYNC_MOE").is_none();
+        let mut early_arena = None;
         if caps.iter().any(|&b| b > 0) {
             let sets = crate::experts::place(m, rank.as_deref(), &caps, &group);
+            // Only adaptive stores need backing copies of every resident expert. With a full
+            // arena, upload directly from those copies instead of reading the GGUF twice.
+            let all_adaptive = gm.adapt > 0 && std::env::var_os("DSX_OLD_MOE").is_none()
+                && aux_g.iter().zip(&sets[1..]).all(|(a, set)| a.2 || set.is_empty());
+            if worker && arena_cap > 0 && all_adaptive && sets.iter().any(|s| !s.is_empty()) {
+                let order = arena_order();
+                if crate::experts::Arena::fits(m, &order, arena_cap) {
+                    eprintln!("arena: loading before GPU experts");
+                    early_arena = Some(load_arena(&order)?);
+                }
+            }
             // staging for in-flight replacements: the largest expert's raw bytes
             let max_raw = (0..c.n_layers)
                 .flat_map(|l| (0..c.n_experts).map(move |e| (l, e)))
@@ -774,7 +799,7 @@ impl<'m> GpuModel<'m> {
                 .max()
                 .unwrap_or(0);
             if !sets[0].is_empty() {
-                let mut s0 = crate::experts::GpuExperts::new(&gm.g, m, &sets[0])?;
+                let mut s0 = crate::experts::GpuExperts::from_arena(&gm.g, m, &sets[0], early_arena.as_ref())?;
                 // DSX_ADAPT_EARLY: replacements start before a token's sync and commit after the next token's, so a stage is
                 // busy for two tokens and twice the stages are needed
                 s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * gm.adapt, max_raw)?;
@@ -801,7 +826,7 @@ impl<'m> GpuModel<'m> {
                 if set.is_empty() {
                     continue;
                 }
-                let mut exp = crate::experts::GpuExperts::new(&ga, m, set)?;
+                let mut exp = crate::experts::GpuExperts::from_arena(&ga, m, set, early_arena.as_ref())?;
                 let adaptive = adaptive && exp.is_fast();
                 if adaptive {
                     // DSX_ADAPT_AUX: in-flight replacements on aux GPUs (default DSX_ADAPT)
@@ -833,7 +858,7 @@ impl<'m> GpuModel<'m> {
             gm.bonus = Some(gm.g.upload(&b)?);
             eprintln!("route bias {x} toward GPU-resident experts (changes the model's routing)");
         }
-        if gm.cpu_moe.is_some() && std::env::var_os("DSX_SYNC_MOE").is_none() {
+        if worker {
             // the CPU worker owns the pool from here on
             gm.cpu_moe = None;
             let xch: &'static crate::handoff::Xch = Box::leak(Box::new(crate::handoff::Xch::new(c.dim)?));
@@ -845,8 +870,11 @@ impl<'m> GpuModel<'m> {
                 })
                 .collect();
             let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
-            let arena: Option<&'static crate::experts::Arena> = if pl.arena_gb > 0.0 {
-                let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+            let arena: Option<&'static crate::experts::Arena> = if let Some(a) = early_arena {
+                Some(Box::leak(Box::new(a)))
+            } else if pl.arena_gb > 0.0 {
+                eprintln!("arena: GPU-first placement");
+                let order = arena_order();
                 // the CPU's experts, and those an adaptive store may evict back to it
                 let adaptive0 = gm.adapt > 0 && gm.exp0.as_ref().is_some_and(|s| s.is_fast());
                 let cpu: Vec<(usize, usize)> = order
@@ -855,14 +883,7 @@ impl<'m> GpuModel<'m> {
                         on_cpu[l][e] || (adaptive0 && gm.exp0.as_ref().unwrap().has(l, e)) || gm.aux.iter().any(|a| a.adaptive && a.exp.has(l, e))
                     })
                     .collect();
-                m.drop_page_cache();
-                let t = std::time::Instant::now();
-                let (a, rest) = crate::experts::Arena::new(m, &cpu, (pl.arena_gb * 1e9) as usize)?;
-                eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file", a.len(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len());
-                // If O_DIRECT was unavailable the arena filled through the mmap: evict those pages again now that the
-                // arena owns the bytes, before the server starts serving at near-full RAM.
-                m.drop_page_cache();
-                Some(Box::leak(Box::new(a)))
+                Some(Box::leak(Box::new(load_arena(&cpu)?)))
             } else {
                 None
             };
