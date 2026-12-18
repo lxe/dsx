@@ -64,6 +64,25 @@ pub fn defer() -> Option<usize> {
     *D.get_or_init(|| std::env::var("DSX_DEFER").ok().and_then(|v| v.parse().ok()))
 }
 
+fn adaptive_defer_weight(value: Option<&str>) -> f32 {
+    value.and_then(|s| s.parse::<f32>().ok()).filter(|&w| w > 0.0 && w <= 1.0).unwrap_or(1.0)
+}
+
+// Compute one credit for the visit, before residency can affect which picks are scored.
+// A run of deferred CPU work can delay the worker's next immediate result.
+fn adaptive_visit_weight(picks: &[i32], rank: Option<usize>, flush: bool, base: f32, scale: bool,
+                         on_cpu: impl Fn(usize) -> bool) -> f32 {
+    let Some(start) = rank else { return 1.0 };
+    if flush || base == 1.0 {
+        return 1.0;
+    }
+    if !scale {
+        return base;
+    }
+    let count = picks.iter().skip(start).filter(|&&e| on_cpu(e as usize)).count();
+    (base * count.max(1) as f32).min(1.0)
+}
+
 pub struct Xch {
     pub buf: HostBuf,
     pub dim: usize,
@@ -182,6 +201,14 @@ impl CpuWorker {
     /// `visits`: the layer of each handoff in a token (the layers in order, or the loop adapter's walk, which visits
     /// the core layers once per pass)
     pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>) -> CpuWorker {
+        let nv = visits.len();
+        let walk = visits.into_iter().enumerate().map(|(i, layer)| (layer, i + 1 == nv)).collect();
+        Self::spawn_with_flushes(m, xch, on_cpu, top_k, arena, walk)
+    }
+
+    /// Each visit supplies its layer and whether the GPU consumes deferred results on that visit.
+    pub(crate) fn spawn_with_flushes(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize,
+                                     arena: Option<&'static crate::experts::Arena>, visits: Vec<(usize, bool)>) -> CpuWorker {
         let ne = m.cfg.n_experts;
         let on_cpu: Arc<Vec<AtomicBool>> = Arc::new(on_cpu.iter().flatten().map(|&b| AtomicBool::new(b)).collect());
         let score: Arc<Vec<AtomicU32>> = Arc::new((0..on_cpu.len()).map(|_| AtomicU32::new(0)).collect());
@@ -210,6 +237,11 @@ impl CpuWorker {
                 let mut cm = CpuMoe::new(Pool::new(&cpus, Duration::from_millis(50)));
                 let nl = m.cfg.n_layers;
                 let nv = visits.len();
+                let deferred_weight = adaptive_defer_weight(std::env::var("DSX_ADAPT_DEFER_WEIGHT").ok().as_deref());
+                let scale = std::env::var("DSX_ADAPT_DEFER_SCALE").is_ok_and(|s| s == "1");
+                if deferred_weight != 1.0 {
+                    eprintln!("adaptive: deferred score weight {deferred_weight}, scale={scale}");
+                }
                 let d = m.cfg.dim;
                 let mut seq = 0u32;
                 let mut x = vec![0f32; d];
@@ -224,7 +256,7 @@ impl CpuWorker {
                 loop {
                     seq += 1;
                     let vi = (seq as usize - 1) % nv;
-                    let l = visits[vi];
+                    let (l, flush) = visits[vi];
                     while xch.flag(ROUTE).load(Ordering::Acquire) < seq {
                         if st.load(Ordering::Relaxed) {
                             return;
@@ -309,6 +341,8 @@ impl CpuWorker {
                             let _ = f.flush();
                         }
                     }
+                    let credit = adaptive_visit_weight(&sel, defer_rank, flush, deferred_weight, scale,
+                                                       |e| oc[l * ne + e].load(Ordering::Relaxed));
                     // distinct CPU-side experts over the tokens, with per-token weights (0 = not routed there)
                     let mut experts: Vec<usize> = vec![];
                     let mut w: Vec<f32> = vec![];
@@ -317,7 +351,10 @@ impl CpuWorker {
                         for j in 0..top_k {
                             let e = sel[t * top_k + j] as usize;
                             let a = &sc[l * ne + e];
-                            a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
+                            // Use the same credit on both devices so promotion and retention agree.
+                            let deferred = defer_rank.is_some_and(|r| j >= r);
+                            let score = f32::from_bits(a.load(Ordering::Relaxed)) + if deferred { credit } else { 1.0 };
+                            a.store(score.to_bits(), Ordering::Relaxed);
                             pk[0].fetch_add(1, Ordering::Relaxed);
                             if !oc[l * ne + e].load(Ordering::Relaxed) {
                                 if let Some(tr) = tier {
@@ -326,7 +363,7 @@ impl CpuWorker {
                                 continue;
                             }
                             pk[1].fetch_add(1, Ordering::Relaxed);
-                            if defer_rank.is_some_and(|r| j >= r) {
+                            if deferred {
                                 // nt == 1 here: each expert appears once
                                 dexperts.push(e);
                                 dw.push(wts[j]);
@@ -415,5 +452,43 @@ impl Drop for CpuWorker {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::{adaptive_defer_weight, adaptive_visit_weight};
+
+    #[test]
+    fn adaptive_weight_validation() {
+        for input in [None, Some(""), Some("bad"), Some("NaN"), Some("inf"), Some("-1"), Some("0"), Some("1.1")] {
+            assert_eq!(adaptive_defer_weight(input), 1.0);
+        }
+        assert_eq!(adaptive_defer_weight(Some("0.25")), 0.25);
+        assert_eq!(adaptive_defer_weight(Some("1")), 1.0);
+    }
+
+    #[test]
+    fn adaptive_rank_and_visit_boundaries() {
+        let picks = [0, 1, 2, 3, 4, 5];
+        // Neither batches nor flush visits (loop anchors, pass ends and the last visit) need a residency scan.
+        let no_scan = |_| panic!("unexpected residency scan");
+        assert_eq!(adaptive_visit_weight(&picks, None, false, 0.25, true, no_scan), 1.0);
+        for scale in [false, true] {
+            assert_eq!(adaptive_visit_weight(&picks, Some(3), true, 0.25, scale, no_scan), 1.0);
+            assert_eq!(adaptive_visit_weight(&picks, Some(3), false, 1.0, scale, no_scan), 1.0);
+        }
+        assert_eq!(adaptive_visit_weight(&picks, Some(3), false, 0.25, false, no_scan), 0.25);
+    }
+
+    #[test]
+    fn adaptive_scale_counts_only_deferred_cpu_picks() {
+        let picks = [6, 1, 4, 5, 0, 2];
+        for (count, expected) in [0.25, 0.25, 0.5, 0.75].into_iter().enumerate() {
+            let cpu = |e| [6, 1, 4, 5, 0, 2][..3 + count].contains(&e);
+            assert_eq!(adaptive_visit_weight(&picks, Some(3), false, 0.25, true, cpu), expected);
+        }
+        assert_eq!(adaptive_visit_weight(&picks, Some(0), false, 0.25, true, |_| true), 1.0);
+        assert_eq!(adaptive_visit_weight(&picks, Some(7), false, 0.25, true, |_| true), 0.25);
     }
 }

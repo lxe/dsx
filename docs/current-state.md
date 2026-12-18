@@ -7,6 +7,24 @@ The default desktop model is **1214 T16** ([`lxe/DeepSeek-V4.1-Flash-1214-dsx-t1
 T16 v1 container format (GGUF types 1010–1012) as the earlier 1017 T16 v1 release (`af2c154` / `76a5d0a` / October 25
 prefill checkpoint). This page separates runtime measurements from model-release quality scores and unfinished proposals.
 
+## Adaptive expert placement
+
+With adaptive placement and `--defer-rank 3`, try `DSX_ADAPT_DEFER_WEIGHT=0.25` to prioritize
+experts that would block the current layer on a CPU miss. During single-token decoding, the first
+three picks earn one point each in the short-term placement score and later picks earn 0.25 each,
+including picks already on GPU. Flush visits (the final visit, loop anchor and pass ends),
+multi-token batches and runs without deferral use full credit.
+Values outside (0, 1] or missing values fall back to 1 (uniform scoring).
+
+Optionally set `DSX_ADAPT_DEFER_SCALE=1` to account for deferred CPU work that can delay the
+next visit. Multiply the deferred credit by the number of deferred CPU picks in this visit
+(minimum multiplier 1, maximum credit 1). At a base of 0.25, zero or one such pick gives 0.25,
+two give 0.50 and three give 0.75. All deferred picks in the visit, including GPU hits, get
+the same credit. Scaling is off by default and has no effect at the default base of 1.
+
+This leaves routing, the deferral boundary and long-term tier statistics unchanged. Placement may
+change generated tokens. Compare both first requests and repeats on your workload.
+
 ## Model package (1214 T16 default)
 
 | Component | Shipped representation |
