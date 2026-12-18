@@ -56,8 +56,9 @@ import v41_gguf_meta as MD  # noqa: E402
 
 MAIN = os.environ.get("V41_MODEL", os.path.expanduser("~/ai/ds41/fp8-1017"))
 DIRS = [MAIN]
-NAME = "DeepSeek V4.1 Flash 1017 (ds41-102 quant)"
-URL = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+_TAG = "1214" if "1214" in os.path.basename(MAIN.rstrip("/")) else "1017"
+NAME = os.environ.get("V41_NAME", f"DeepSeek V4.1 Flash {_TAG} (dsx T16 quant)")
+URL = os.environ.get("V41_URL", f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{_TAG}")
 ROLES = (("gate", "w1"), ("up", "w3"), ("down", "w2"))
 ENGRAM_ROW = 264
 ALIGN = MD.GGUF_ALIGNMENT

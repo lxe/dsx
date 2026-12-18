@@ -88,8 +88,20 @@ def call(method, key, query=None, body=b""):
     auth = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
     req = urllib.request.Request(f"https://{HOST}{path}" + (f"?{q}" if q else ""), data=body if method != "GET" else None,
                                  method=method, headers={"Authorization": auth, "x-amz-date": amz, "x-amz-content-sha256": ph})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return r.read()
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == 5:
+                raise
+            import time
+            time.sleep(min(2.0 * (attempt + 1), 10.0))
+        except Exception:
+            if attempt == 5:
+                raise
+            import time
+            time.sleep(min(2.0 * (attempt + 1), 10.0))
 
 
 def _strip(tag):

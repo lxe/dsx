@@ -1,24 +1,27 @@
 <h1 align="center">dsx</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash-1017 (552 B + 196 B Engram) on your old gaming PC</b><br>
-two RTX 3090s and 128 GB of RAM · 40+ tokens/s decode · 1,000+ tokens/s prefill measured · full routing, no expert pruning · OpenAI- and
+<p align="center"><b>DeepSeek-V4.1-Flash-1214 (552 B + 196 B Engram) on your old gaming PC</b><br>
+two RTX 3090s and 128 GB of RAM · 30–40+ tokens/s decode · 1,000+ tokens/s prefill measured · full routing, no expert pruning · OpenAI- and
 Anthropic-compatible API · chat in the browser, pictures, thinking levels</p>
 
 <p align="center">
-<a href="https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20model-dsx--t16-yellow" alt="Model: dsx-t16"></a>
+<a href="https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20model-1214%20dsx--t16-yellow" alt="Model: 1214 dsx-t16"></a>
 <a href="https://x.com/lxe"><img src="docs/assets/twitter-lxe.svg" alt="Follow @lxe on Twitter / X"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
 <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust"></a>
 <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-13-76B900?logo=nvidia" alt="CUDA 13"></a>
 </p>
 
-dsx runs **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**
+dsx runs **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (and the earlier [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) release)
 locally on two RTX 3090s and 128 GB of RAM. It is a Rust and CUDA inference engine with a T16 quantized model,
 a browser chat UI, image input, and OpenAI- and Anthropic-compatible APIs for coding agents.
 
-The [current model](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16) is a single 252 GB GGUF with
-the experts, Engram memory and tokenizer included. The download also supplies the expert ranking and a separate
-vision tower. [T16](docs/t16-format.md) uses a trellis format designed for both desktop CPU and GPU execution.
+The [current model (`1214`)](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16) is a single 252 GB GGUF with
+the T16 experts, native 1214 IQ4_NL Engram memory and tokenizer included (with a 302 GB `Q6_K` Engram build on branch
+`q6k-engram`). Empirical-Bayes count-adaptive Hessian shrinkage and OOD-tuned regularization cut untouched Lucebox KL
+from 0.196 (`1017` T16 v1) to **0.1714** (`IQ4_NL`) / **0.1704** (`Q6_K`) at the same 141 GB model size. The download
+also supplies the 1214 expert ranking and vision tower. [T16](docs/t16-format.md) uses a trellis format designed for
+both desktop CPU and GPU execution.
 
 ## Quick start
 
@@ -28,7 +31,7 @@ You need Rust, CUDA 13 and an x86 CPU with AVX2; AVX-VNNI or AVX-512 VNNI is pre
 Download the model and build the NVIDIA runner:
 
 ```bash
-hf download lxe/DeepSeek-V4.1-Flash-1017-dsx-t16 --local-dir dsx-t16
+hf download lxe/DeepSeek-V4.1-Flash-1214-dsx-t16 --local-dir dsx-t16
 CUDA_ARCHS=86 cargo build --release -p dsx --features cuda
 ```
 
@@ -42,7 +45,7 @@ unchanged. Measured on 2x V100-PCIE-32GB with 108 GB of RAM: 21-23 tokens/s deco
 
 ```bash
 CUDA_ARCHS=70 cargo build --release -p dsx --features cuda
-DSX_GPUS=0,1 ./target/release/dsx-server --model dsx-t16/DeepSeek-V4.1-Flash-1017-dsx-t16.gguf \
+DSX_GPUS=0,1 ./target/release/dsx-server --model dsx-t16/DeepSeek-V4.1-Flash-1214-dsx-t16.gguf \
   --rank dsx-t16/expert-rank.json --main-gb=-2.0 --arena-gb 85 --ctx 131072
 ```
 
@@ -50,7 +53,7 @@ Start the server:
 
 ```bash
 ./target/release/dsx-server \
-  --model dsx-t16/DeepSeek-V4.1-Flash-1017-dsx-t16.gguf \
+  --model dsx-t16/DeepSeek-V4.1-Flash-1214-dsx-t16.gguf \
   --rank dsx-t16/expert-rank.json \
   --ctx 131072 \
   --arena-gb 110 \
@@ -82,7 +85,7 @@ sm_89 and sm_120 kernels; `--build-arg CUDA_ARCHS=86` narrows the fatbin to one 
 docker build -t dsx .
 docker run --gpus all --ipc=host --ulimit memlock=-1:-1 \
   -v "$PWD/dsx-t16:/models:ro" -p 8090:8090 dsx \
-  --model /models/DeepSeek-V4.1-Flash-1017-dsx-t16.gguf \
+  --model /models/DeepSeek-V4.1-Flash-1214-dsx-t16.gguf \
   --rank /models/expert-rank.json --ctx 131072 --arena-gb 110 \
   --host 0.0.0.0 --port 8090
 ```
@@ -120,9 +123,15 @@ Use `--api-key` to require authentication.
 
 ## Performance
 
-On the reference two-3090 machine, a T16 free-generation run measured **41.0 tokens/s** with `--defer-rank 3` and
-optional FP8 Engram projections (`DSX_ENGRAM_FP8=1`). FP8 projections are off by default. This was a 120-token run
-after 300 tokens; throughput depends on context length, expert routing and cache warm-up.
+On `DeepSeek-V4.1-Flash-1214` (`lxe/DeepSeek-V4.1-Flash-1214-dsx-t16`), sustained exact-T16 generation on two RTX 3090s
+and 128 GB RAM (`--ctx 131072 --arena-gb 102`, **without** `--defer-rank`, AVX2 host CPU) measured **30.1–31.9 tokens/s**
+across 4.7K–32.8K generated tokens (82.9% GPU expert hit rate, 0.3% file hits), with untouched Lucebox KL **0.1714**
+(`IQ4_NL`) / **0.1704** (`Q6_K`) against 1214 FP8.
+
+On the reference two-3090 + i7-12700K machine (1017 T16 weights, identical binary layout), a T16 free-generation run
+measured **41.0 tokens/s** with `--defer-rank 3` and optional FP8 Engram projections (`DSX_ENGRAM_FP8=1`). FP8
+projections are off by default. This was a 120-token run after 300 tokens; throughput depends on context length, expert
+routing and cache warm-up.
 
 The October 25 prefill checkpoint measured **1,008 tokens/s** on an 8,000-token prompt with an 8K chunk,
 256K context allocation and the same T16 weights. The [prefill profile and receipts](bench/results/2026-10-25-prefill/README.md)

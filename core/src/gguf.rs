@@ -444,17 +444,37 @@ pub fn split(src: &Path, prefix: &str, n: usize, name: Option<&str>, u32_arrays:
     }
     let align = g.kv.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32);
     let total: u64 = g.order.iter().map(|k| g.tensors[k].bytes).sum();
-    // cut points: shard s ends at the first tensor boundary past s/n of the bytes
+    // cut points: if a single giant tensor (e.g. Engram table) exceeds total/n and --add wasn't used,
+    // place giant tensor(s) in the final shard and balance the rest across the earlier shards.
     let mut groups: Vec<Vec<(&Gguf, &TensorInfo)>> = vec![vec![]; n];
-    let mut acc = 0u64;
-    for k in &g.order {
-        let t = &g.tensors[k];
-        let s = ((acc as u128 * n_main as u128 / total as u128) as usize).min(n_main - 1);
-        groups[s].push((&g, t));
-        acc += t.bytes;
-    }
-    if let Some(x) = &xg {
-        groups[n - 1] = x.order.iter().map(|k| (x, &x.tensors[k])).collect();
+    if xg.is_none() && n >= 2 && g.order.iter().any(|k| g.tensors[k].bytes * (n as u64) > total) {
+        let mut small = vec![];
+        for k in &g.order {
+            let t = &g.tensors[k];
+            if t.bytes * (n as u64) > total {
+                groups[n - 1].push((&g, t));
+            } else {
+                small.push(t);
+            }
+        }
+        let small_total: u64 = small.iter().map(|t| t.bytes).sum();
+        let mut acc = 0u64;
+        for t in small {
+            let s = ((acc as u128 * (n - 1) as u128 / small_total.max(1) as u128) as usize).min(n - 2);
+            groups[s].push((&g, t));
+            acc += t.bytes;
+        }
+    } else {
+        let mut acc = 0u64;
+        for k in &g.order {
+            let t = &g.tensors[k];
+            let s = ((acc as u128 * n_main as u128 / total as u128) as usize).min(n_main - 1);
+            groups[s].push((&g, t));
+            acc += t.bytes;
+        }
+        if let Some(x) = &xg {
+            groups[n - 1] = x.order.iter().map(|k| (x, &x.tensors[k])).collect();
+        }
     }
     anyhow::ensure!(groups.iter().all(|v| !v.is_empty()), "too many shards for {} tensors", n_tensors);
     let s64 = |w: &mut Vec<u8>, s: &str| {

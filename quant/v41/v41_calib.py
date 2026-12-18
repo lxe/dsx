@@ -535,8 +535,11 @@ def screen_expert(exp, xe, ge, fit, lim, min_fit, damps=(0.01,), key=None):
     if st["n_eval"] == 0:              # nothing held out: measure on the fit tokens (flagged)
         xv, gv, st["eval_on_fit"] = xf, gf, True
     do_gptq = st["n_fit"] >= min_fit
-    if do_gptq:
+    want_h = do_gptq or (bool(os.environ.get("V41_DUMP_ALL")) and st["n_fit"] >= 1)
+    if want_h:
         H1, H2 = act_hessians(xf, W1, W3, gf, lim)
+        if not do_gptq:
+            st["lowdata"] = True
     else:                               # too few tokens for a Hessian: weight-space importance only
         H1 = torch.eye(D, device=xe.device); H2 = torch.eye(W2.shape[1], device=xe.device)
         st["lowdata"] = True
@@ -547,7 +550,7 @@ def screen_expert(exp, xe, ge, fit, lim, min_fit, damps=(0.01,), key=None):
                     "H1": H1.cpu(), "H2": H2.cpu(), "xv": xv.cpu(), "gv": gv.cpu(), "lim": lim, "n_fit": st["n_fit"]},
                    os.path.join(dump, f"L{key[0]:02d}_e{key[1]:03d}.pt"))
     if key is not None and os.environ.get("V41_DUMP_ALL"):
-        dump_expert(key[0], key[1], W1, W3, W2, H1 if do_gptq else None, H2 if do_gptq else None, lim, st["n_fit"])
+        dump_expert(key[0], key[1], W1, W3, W2, H1 if want_h else None, H2 if want_h else None, lim, st["n_fit"])
     if not len(xv):
         return st
     Y = expert_f(xv, W1, W3, W2, gv, lim)
@@ -606,6 +609,9 @@ def cmd_layer(a):
     pre_in = np.load(wpath("pre", f"L{L:02d}.npy"))
     sp = wpath("shared", f"L{L:02d}.pt")
     shared = torch.load(sp) if os.path.exists(sp) else [dict.fromkeys(SHARED) for _ in range(N // B)]
+    # On 24-32 GB GPUs, keep X (6.8 GB) and Y (6.8 GB BF16, matching hc_post's BF16 input) on GPU for 10x speed;
+    # on >=48 GB GPUs, keep Y in FP32 on GPU.
+    low_vram = dev != "cpu" and torch.cuda.get_device_properties(0).total_memory < 48 * (1 << 30)
     resid = torch.empty((N, S, HC, D), dtype=BF16, device="cpu")
     X = torch.empty((N * S, D), dtype=BF16, device=dev)
     post = torch.empty((N, S, HC), dtype=torch.float32, device=dev)
@@ -632,7 +638,8 @@ def cmd_layer(a):
             resid[i0:i1] = x.cpu()
             shared[bi] = {k: (None if getattr(M.shared_attn, k) is None else getattr(M.shared_attn, k).clone().cpu())
                           for k in SHARED}
-        assert torch.isfinite(X).all(), "non-finite MoE input"
+        for c in range(0, N * S, 65536):
+            assert torch.isfinite(X[c:c + 65536]).all(), "non-finite MoE input"
         log(f"layer {L}: attention half {N}x{S} in {time.time() - t1:.0f} s"
             + (f", engram rows read {blk.engram.embed.rows:,}" if blk.engram is not None else ""))
 
@@ -644,7 +651,34 @@ def cmd_layer(a):
         for c in range(0, T, 65536):
             wts[c:c + 65536], idx[c:c + 65536] = blk.ffn.gate(X[c:c + 65536])
         is_eval_tok = torch.tensor(meta["is_eval"], device=dev).repeat_interleave(S)
-        Y = torch.zeros((T, D), dtype=torch.float32, device=dev)
+        # Layer-level shared gate/up input Hessian (Empirical-Bayes prior for count-adaptive per-expert shrinkage)
+        if os.environ.get("V41_DUMP_ALL") or (
+            os.environ.get("V41_DUMP") and str(L) in os.environ.get("V41_DUMP_LAYER", str(L)).split(",")
+        ):
+            fit_idx = torch.where(~is_eval_tok)[0]
+            H1_shared = torch.zeros((D, D), dtype=torch.float32, device=dev)
+            for c in range(0, len(fit_idx), ROWS):
+                xf_c = X[fit_idx[c:c + ROWS]].float()
+                H1_shared += xf_c.T @ xf_c
+            if len(fit_idx) > 0:
+                H1_shared /= float(len(fit_idx))
+            shared_obj = {"L": L, "H1_mean": H1_shared.cpu(), "n_fit_total": int(len(fit_idx))}
+            if os.environ.get("V41_DUMP_ALL"):
+                ldir = os.path.join(os.environ["V41_DUMP_ALL"], f"L{L:02d}")
+                os.makedirs(ldir, exist_ok=True)
+                sp_tmp = os.path.join(ldir, "shared.pt.tmp")
+                torch.save(shared_obj, sp_tmp)
+                os.replace(sp_tmp, os.path.join(ldir, "shared.pt"))
+            if os.environ.get("V41_DUMP") and str(L) in os.environ.get("V41_DUMP_LAYER", str(L)).split(","):
+                os.makedirs(os.environ["V41_DUMP"], exist_ok=True)
+                torch.save(shared_obj, os.path.join(os.environ["V41_DUMP"], f"L{L:02d}_shared.pt"))
+            del H1_shared, fit_idx
+        if low_vram:
+            blk.attn = None
+            blk.engram = None
+            torch.cuda.empty_cache()
+        Y_dtype = BF16 if low_vram else torch.float32
+        Y = torch.zeros((T, D), dtype=Y_dtype, device=dev)
         stats, lim = {}, args.swiglu_limit
         hook = getattr(a, "expert_hook", None)
         bhook = getattr(a, "expert_batch_hook", None)   # v41_quant native path: several experts per call
@@ -655,7 +689,7 @@ def cmd_layer(a):
             if batch:
                 for (bex, btok, bst), (bout, bextra) in zip([(x[0], x[1], x[-1]) for x in batch], bhook(L, [x[2:-1] for x in batch])):
                     bst.update(bextra)
-                    Y.index_add_(0, btok, bout.float())
+                    Y.index_add_(0, btok, bout.to(Y_dtype))
                     stats[bex] = bst
             batch, batch_tok = [], 0
 
@@ -679,7 +713,7 @@ def cmd_layer(a):
             if hook is not None:        # v41_quant: quantize this expert; its output replaces the teacher's
                 out, extra = hook(L, ex, blk.ffn.experts[ex], xe, ge, ~is_eval_tok[tok], lim, out)
                 st.update(extra)
-            Y.index_add_(0, tok, out.float())
+            Y.index_add_(0, tok, out.to(Y_dtype))
             if not a.no_gptq and ex < a.gptq_experts and ex % a.expert_stride == 0:
                 st.update(screen_expert(blk.ffn.experts[ex], xe, ge, ~is_eval_tok[tok], lim, a.min_fit, a.damps, key=(L, ex)))
             stats[ex] = st
@@ -687,11 +721,11 @@ def cmd_layer(a):
                 log(f"layer {L}: experts {ex + 1}/{NE} ({time.time() - t2:.0f} s)")
         if bhook is not None:
             flush()
-        routed_energy = sum(float(Y[c:c + 65536].square().sum()) for c in range(0, T, 65536))   # chunked: Y is ~8 GB at 192 x 2048
+        routed_energy = sum(float(Y[c:c + 65536].float().square().sum()) for c in range(0, T, 65536))
         if getattr(a, "moe_done_hook", None) is not None:   # v41_quant: experts no token reached, write the layer
             a.moe_done_hook(L, blk, stats)
-        for c in range(0, T, 16384):   # 16K rows: X and Y already hold ~16 GB at 192 x 2048
-            Y[c:c + 16384] += blk.ffn.shared_experts(X[c:c + 16384])
+        for c in range(0, T, 16384):
+            Y[c:c + 16384] += blk.ffn.shared_experts(X[c:c + 16384]).to(Y_dtype)
         log(f"layer {L}: MoE{'' if a.no_gptq else ' + GPTQ screening'} in {time.time() - t2:.0f} s")
 
         if a.screen_only:               # sweep run: stats only, the h chain is left alone
@@ -704,7 +738,7 @@ def cmd_layer(a):
         h_out = h_memmap(L + 1, "w+", N, S)
         for i0 in range(0, N, B):
             i1 = i0 + B
-            y = Y[i0 * S:i1 * S].view(B, S, D).to(BF16)
+            y = Y[i0 * S:i1 * S].view(B, S, D).to(dev, BF16)
             xo = blk.hc_post(y, resid[i0:i1].to(dev), post[i0:i1], comb[i0:i1])
             assert torch.isfinite(xo).all(), f"non-finite output, batch {i0}"
             h_out[i0:i1] = xo.view(torch.int16).cpu().numpy()
