@@ -77,6 +77,7 @@ def log(*a):
 
 # ================================================================== source shards
 def source_identity(index_sha256, release=None):
+    """(general.name, general.source.url).  V41_NAME / V41_URL replace the text, not the release checks."""
     detected = INDEX_RELEASES.get(index_sha256)
     if detected and release and detected != release:
         raise ValueError(f"--source-release {release} conflicts with the official {detected} index")
@@ -84,7 +85,8 @@ def source_identity(index_sha256, release=None):
     if not release:
         raise ValueError("unrecognized checkpoint index; specify --source-release 1017 or 1214")
     name = f"DeepSeek V4.1 Flash {release}" + (" (ds41-102 quant)" if release == "1017" else "")
-    return name, f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{release}"
+    url = f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{release}"
+    return os.environ.get("V41_NAME", name), os.environ.get("V41_URL", url)
 
 
 class Source:

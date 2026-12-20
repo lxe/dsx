@@ -1,0 +1,60 @@
+{
+  "base_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "format": "dsx GGUF (T16 v1 container), one file: the model, embedded tokenizer, and native 1214 IQ4_NL Engram table. The Q6_K-Engram version (4 shards) is on branch q6k-engram",
+  "runtime": "https://github.com/lxe/dsx",
+  "version": "1214 T16 (Empirical-Bayes + OOD sigma)",
+  "quantization": {
+    "routed_experts": "T16 trellis (exllamav3 v1.6.4 bitshift trellis, codebook 0x3A2F 16-bit multiply + 2-byte sum, column-major tile positions; dsx GGUF types 1010-1012, trellis | suh | svh per matrix). Layers 0-19: 1.5 / 1.5 / 2 bits (gate / up / down); 20-39: 2 / 2 / 2.5. Empirical-Bayes count-adaptive Hessian shrinkage (alpha_gu=256 toward layer-shared H1_mean, alpha_dn=32 isotropic ridge), sigma_gu=0.25, sigma_dn=0.30 (selected on disjoint eval2 L5 OOD U-curve). Output gains baked into svh: gate/up x1.00, down x1.02 at 2 bits, x1.01 at 2.5 bits (selected on eval2 dev split)",
+    "calibration": "715K tokens (calib4: coding-agent sessions, agent/code prompts, reasoning traces, Wikipedia, code, chat) re-collected through DeepSeek-V4.1-Flash-1214 FP8",
+    "dense": "Q8_0 from official 1214 FP8 weights; F16 Engram projection matrices",
+    "engram": "Native 1214 IQ4_NL (ggml type 20, 111 GB) quantized directly from official 1214 FP8 shards (0 NaNs). Branch q6k-engram: native 1214 Q6_K (ggml type 14, 161 GB)"
+  },
+  "files": {
+    "gguf": [
+      "DeepSeek-V4.1-Flash-1214-dsx-t16.gguf"
+    ],
+    "expert_rank": "expert-rank.json",
+    "vision": "vision.safetensors"
+  },
+  "quality": {
+    "untouched_lucebox_1214": {
+      "eval": "Lucebox 8 x 1024 tokens vs DeepSeek-V4.1-Flash-1214 FP8 top-256 log-probs (prefill, no deferral; untouched held-out test)",
+      "fp8_ppl": 8.760,
+      "fp8_top1": 0.525,
+      "iq4_nl_engram": {
+        "kl": 0.1714,
+        "top1": 0.8183,
+        "perplexity": 9.7308
+      },
+      "q6k_engram": {
+        "kl": 0.1704,
+        "top1": 0.8174,
+        "perplexity": 9.6840
+      }
+    },
+    "eval2_dev_1214": {
+      "eval": "Disjoint SWE-agent / GitHub / OpenHermes 8,184 tokens vs 1214 FP8 top-256 log-probs (used for L5 sigma U-curve and output gain sweep)",
+      "fp8_ppl": 2.641,
+      "fp8_top1": 0.808,
+      "iq4_nl_engram": {
+        "kl": 0.1142,
+        "top1": 0.9223,
+        "perplexity": 2.7455
+      },
+      "q6k_engram": {
+        "kl": 0.1105,
+        "top1": 0.9242,
+        "perplexity": 2.7347
+      }
+    }
+  },
+  "tokenizer": "official 1214 tokenizer.json stored in the GGUF as the string key dsx.tokenizer_json",
+  "speed_2x3090_exact": {
+    "hardware": "2x RTX 3090 (24 GB, 19.4-19.6 GB/s PCIe) + EPYC 7K62 (AVX2) + 128 GB RAM",
+    "flags": "--ctx 131072 --arena-gb 102 --rank expert-rank.json (no --defer-rank)",
+    "gpu_expert_hit_rate": 0.829,
+    "decode_none_4697tok_tps": 31.93,
+    "decode_think_32768tok_tps": 31.58,
+    "decode_think_16384tok_tps": 30.11
+  }
+}

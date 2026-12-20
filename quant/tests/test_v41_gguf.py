@@ -1,14 +1,23 @@
 """CPU-only export checks; no checkpoint or GPU required."""
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'v41'))
 import v41_gguf as gguf
 
 
 class ExportIdentity(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ)  # restores the caller's environment after each test
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('V41_NAME', None)
+        os.environ.pop('V41_URL', None)
+
     def test_official_1214_index(self):
         digest = 'defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e'
         self.assertEqual(gguf.source_identity(digest), (
@@ -30,6 +39,15 @@ class ExportIdentity(unittest.TestCase):
         digest = 'defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e'
         with self.assertRaisesRegex(ValueError, '1214'):
             gguf.source_identity(digest, '1017')
+
+    def test_env_overrides_text_but_not_release_checks(self):
+        digest = 'defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e'
+        with patch.dict(os.environ, {'V41_NAME': 'custom', 'V41_URL': 'https://example.invalid/m'}):
+            self.assertEqual(gguf.source_identity(digest), ('custom', 'https://example.invalid/m'))
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                gguf.source_identity(digest, '1017')
+            with self.assertRaisesRegex(ValueError, '--source-release'):
+                gguf.source_identity('0' * 64)
 
 
 class ScaleLayout(unittest.TestCase):

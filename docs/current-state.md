@@ -1,23 +1,25 @@
 # NVIDIA runtime and measurement status
 
-The default desktop model is T16 v1: DeepSeek-V4.1-Flash-1017 with T16 routed experts, Q8_0 dense weights and an
-IQ4_NL Engram lookup table in one GGUF. The October 23, 2026 NVIDIA kernel integration is af2c154; 76a5d0a records
-its serving configuration. The October 25 prefill checkpoint adds opt-in kernels and buffer reuse, with an 8K-chunk serving profile.
-This page separates those runtime measurements from model-release quality scores and unfinished proposals.
+The default desktop model is **1214 T16** ([`lxe/DeepSeek-V4.1-Flash-1214-dsx-t16`](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16)):
+`DeepSeek-V4.1-Flash-1214` with T16 routed experts (Empirical-Bayes count-adaptive Hessian shrinkage, OOD-tuned
+`sigma_gu=0.25 / sigma_dn=0.30`, dev-tuned down gains `down:2=1.02 / down:2.5=1.01`), Q8_0 dense weights, and a native
+1214 IQ4_NL Engram lookup table in one 252 GB GGUF (`q6k-engram` branch: 302 GB Q6_K in four shards). It uses the same
+T16 v1 container format (GGUF types 1010–1012) as the earlier 1017 T16 v1 release (`af2c154` / `76a5d0a` / October 25
+prefill checkpoint). This page separates runtime measurements from model-release quality scores and unfinished proposals.
 
-## Model package
+## Model package (1214 T16 default)
 
 | Component | Shipped representation |
 |---|---|
 | Routed experts | T16, types 1010/1011/1012; each matrix is `trellis \| suh \| svh` |
 | Bit layout | gate/up/down 1.5/1.5/2 in layers 0–19; 2/2/2.5 in layers 20–39 |
-| Quantizer | patched ExLlamaV3, Hadamard-128, column-major tile positions, sigma_reg=2 |
-| Output gains | gate/up ×1.13 at K1.5 and ×1.04 at K2, baked into `svh`; chosen on the reported eval |
-| Dense weights | Q8_0; separate F16 Engram projection matrices remain as shipped |
-| Engram lookup table | IQ4_NL; the `q6k-engram` model branch provides Q6_K instead |
-| Tokenizer | embedded in GGUF metadata |
-| Vision | optional `vision.safetensors` beside the model |
-| Placement ranking | `expert-rank.json`, passed through `--rank` |
+| Quantizer | patched ExLlamaV3, Hadamard-128, column-major tile positions; Empirical-Bayes shrinkage (`alpha_gu=256`, `alpha_dn=32`), `sigma_gu=0.25`, `sigma_dn=0.30` |
+| Output gains | `gate/up ×1.00`, `down ×1.02` at K2 and `×1.01` at K2.5, baked into `svh`; selected on disjoint `eval2` dev split (Lucebox untouched) |
+| Dense weights | Q8_0 from official 1214 FP8 weights; separate F16 Engram projection matrices remain as shipped |
+| Engram lookup table | Native 1214 IQ4_NL (111 GB); the `q6k-engram` branch provides native 1214 Q6_K (161 GB) instead |
+| Tokenizer | 1214 `tokenizer.json` embedded in GGUF metadata (`dsx.tokenizer_json`) |
+| Vision | optional 1214 `vision.safetensors` beside the model (266 BF16 tensors) |
+| Placement ranking | 1214 `expert-rank.json`, passed through `--rank` |
 
 The default GGUF is 251,592,261,632 bytes (~252 decimal GB). The Q6_K alternative is ~302 GB in four shards.
 These file layouts were checked against the Hugging Face model API on October 24. The T16 model revision was
@@ -69,7 +71,11 @@ The reference machine is two RTX 3090s, an i7-12700K and 128 GB DDR4. Sizes are 
 
 | Result | Build and workload | Source |
 |---|---|---|
-| KL 0.196, top-1 80.9%, perplexity 9.54 | T16 v1, IQ4_NL lookup table, prefill-path Lucebox 8×1024, deferral off | [model card](../cards/dsx-t16/README.md#quality) |
+| **KL 0.1714, top-1 81.83%, ppl 9.73** | **1214 T16, native IQ4_NL Engram, untouched Lucebox 8×1024 vs 1214 FP8 (ppl 8.76), prefill path, deferral off** | [1214 model card](../cards/dsx-t16-1214/README.md#quality) |
+| **KL 0.1704, top-1 81.74%, ppl 9.68** | **1214 T16, native Q6_K Engram (`q6k-engram`), untouched Lucebox 8×1024 vs 1214 FP8, deferral off** | [1214 model card](../cards/dsx-t16-1214/README.md#quality) |
+| **KL 0.1142 / 92.23% (`IQ4_NL`), 0.1105 / 92.42% (`Q6_K`)** | **1214 T16, disjoint `eval2` (SWE-agent/GitHub/OpenHermes, 8,184 tok) vs 1214 FP8 (ppl 2.64)** | [1214 model card](../cards/dsx-t16-1214/README.md#quality) |
+| **30.1–31.9 tok/s sustained exact-T16 decode** | **1214 T16 on 2× RTX 3090 + EPYC 7K62 (AVX2) + 128 GB RAM, `--ctx 131072 --arena-gb 102`, no deferral, 4.7K–32.8K tokens, 82.9% GPU hit rate** | [1214 model card](../cards/dsx-t16-1214/README.md#speed--live-verification-2x-rtx-3090--128-gb-ram) |
+| KL 0.196, top-1 80.9%, perplexity 9.54 | 1017 T16 v1, IQ4_NL lookup table, prefill-path Lucebox 8×1024 vs 1017 FP8, deferral off | [1017 model card](../cards/dsx-t16/README.md#quality) |
 | KL 0.194, top-1 81.4% | same expert build, Q6_K lookup table, prefill-path eval | model card |
 | 34.9 tok/s; 36.8 with defer=3 | earlier T16 release build, free generation after 3K prompt, 300 new tokens; GPU limits 250/280 W | [model card speed table](../cards/dsx-t16/README.md#speed) |
 | 1,007.84 tok/s prefill | October 25 checkpoint, 8K prompt/chunk, 256K allocation, fixed T16, F16 Engram projections, all four new prefill flags; two warm rounds, zero reused KV tokens | [prefill receipts](../bench/results/2026-10-25-prefill/README.md) |

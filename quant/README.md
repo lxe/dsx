@@ -11,7 +11,8 @@ old budgets and completed-run scripts are historical records, not standing autho
 `v41/v41_gguf.py` identifies the official Flash-1017 and [Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
 indexes by SHA-256 for `general.name` and `general.source.url`. Their configs and tokenizers are byte-identical;
 the index identifies the layout, **not** the weights. For a rewritten index, specify `--source-release 1017` or
-`--source-release 1214`. Keep the verified shard `.ok` markers. From the repo root, check the plan without writing:
+`--source-release 1214`. `V41_NAME` and `V41_URL` replace the written name and URL, not these release checks.
+Keep the verified shard `.ok` markers. From the repo root, check the plan without writing:
 
 ```bash
 V41_MODEL=/path/to/Flash-1214 python3 quant/v41/v41_gguf.py --dry-run --out base.gguf \
@@ -19,8 +20,8 @@ V41_MODEL=/path/to/Flash-1214 python3 quant/v41/v41_gguf.py --dry-run --out base
 ```
 
 Removing `--dry-run` creates an **incomplete** base with empty expert regions. Use 1214 calibration, T16 packs
-for every layer, a matching rank and the 1214 `per_layer_token_embd.weight` Engram table. Embed the source
-`tokenizer.json` with `dsx split --tokenizer-json` or pass `dsx-server --tokenizer`. The server uses
+for every layer, a matching rank and the 1214 `per_layer_token_embd.weight` Engram table. The export stores the
+source `tokenizer.json` as `dsx.tokenizer_json`, so `dsx-server` needs no `--tokenizer`. The server uses
 `deepseek-recipe`, not the revised Jinja template. This checks export layout only, not inference quality,
 tool/image prompt parity, vision or DSpark. Validate the packed model against the same release before use.
 
