@@ -594,8 +594,12 @@ impl GpuModel<'_> {
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
-        self.verify_t = tokens.len();
+        // commit_ready queues the expert table write on the aux stream and
+        // disables the CPU copy immediately. Queue that write BEFORE the
+        // consumers, or the first batch after a swap can miss both copies.
+        self.adapt_flush()?;
         self.enqueue_aux(tokens.len())?;
+        self.verify_t = tokens.len();
         self.g.bind();
         let r = self.prefill_pass(pb, tokens, true, true);
         self.verify_t = 0;
@@ -608,7 +612,9 @@ impl GpuModel<'_> {
         if let Some(t) = self.tier {
             t.note_busy();
         }
-        self.adapt_flush()?;
+        if self.verify_t == 0 {
+            self.adapt_flush()?;
+        }
         if pb.stage_off.get() > 0 {
             // the previous pass's staged uploads may still be in flight
             self.g.sync()?;
@@ -1453,4 +1459,63 @@ pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> 
     }
     let gather_s = t_h.elapsed().as_secs_f64() - hash_s;
     Ok(EngramRows { eidx, rows, n: ids.len(), distinct: uniq.len(), hash_s, gather_s })
+}
+
+/// The last handoff survives verify, so we can observe the auxiliary sum
+/// without instrumenting the kernels. No draft model or saved tier needed.
+#[test]
+#[ignore = "set DSX_TIER=0 and DSX_TEST_GGUF to a 1214 T16 model with two CUDA GPUs"]
+fn verify_sees_pending_aux_expert() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    anyhow::ensure!(!crate::tier::enabled(), "set DSX_TIER=0 for repeatable placement");
+    let path = std::env::var("DSX_TEST_GGUF")?;
+    let m = Model::load(std::path::Path::new(&path), None, None)?;
+    let placement = Placement { gpu0_gb: 1.0, aux_gb: 1.0, arena_gb: 0.0, prefill_chunk: 128, rank: None };
+    let mut gm = GpuModel::with_placement(&m, 0, 4096, placement)?;
+    anyhow::ensure!(gm.aux.len() == 1 && gm.aux[0].adaptive, "need one adaptive auxiliary GPU");
+    let pb = gm.pb.take().unwrap();
+    let tokens = [42, 43];
+    let snap = gm.snapshot()?;
+    let xch = gm.xch.unwrap();
+    let picks = || xch.sel(tokens.len() * m.cfg.top_k);
+    let sum = || xch.y_aux(0, tokens.len()).to_vec();
+
+    // Find a real CPU pick and evict an unselected expert of the same
+    // layer. This leaves every earlier layer's placement unchanged.
+    gm.verify(&pb, &tokens)?;
+    let before = sum();
+    let selected = picks().to_vec();
+    let l = m.cfg.n_layers - 1;
+    let e = selected.iter().map(|&i| i as usize).find(|&i| !gm.resident(l, i)).expect("CPU pick");
+    let aux = &mut gm.aux[0];
+    let victim = (0..m.cfg.n_experts).find(|&i| aux.exp.has(l, i) && !selected.contains(&(i as i32))).expect("unused slot");
+    let x = &m.layers[l].experts[e];
+    let raw = [x.gate.bytes(), x.up.bytes(), x.down.bytes()];
+    assert_eq!(aux.exp.types(l, victim), Some((x.gate.ty, x.down.ty)));
+    assert!(aux.exp.begin_swap(&aux.g, (l, victim), (l, e), raw)?);
+    let cpu = gm.worker.as_ref().unwrap().on_cpu.clone();
+    cpu[l * m.cfg.n_experts + victim].store(true, Relaxed);
+    let promoted = &cpu[l * m.cfg.n_experts + e];
+    assert!(promoted.load(Relaxed));
+
+    gm.restore(&snap)?;
+    assert!(gm.aux[0].exp.is_pending(l, e));
+    let first = gm.verify(&pb, &tokens)?;
+    assert_eq!(picks(), selected);
+    assert!(!promoted.load(Relaxed));
+    let actual = sum();
+
+    // Replay with the same placement, now fully published on the device.
+    gm.restore(&snap)?;
+    let replay = gm.verify(&pb, &tokens)?;
+    assert_eq!(picks(), selected);
+    let expected = sum();
+    assert_ne!(expected, before, "the promoted expert must contribute");
+    let changed = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    let logits = first.iter().flatten().zip(replay.iter().flatten()).filter(|(a, b)| a != b).count();
+    eprintln!("layer {l}, expert {e}, unchanged auxiliary sum: {}, differing logits: {logits}", actual == before);
+    assert_eq!(changed, 0, "first auxiliary sum differs from resident replay");
+    assert_eq!(logits, 0);
+    Ok(())
 }
