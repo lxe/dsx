@@ -499,6 +499,20 @@ impl Gpu {
         result
     }
 
+    /// Scatter packed rows into a contiguous column range on this GPU's stream.
+    pub(crate) fn copy_rows(&self, dst: u64, pitch: usize, src: u64, width: usize, rows: usize) -> Result<()> {
+        self.bind();
+        let device = cu::CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        let copy = cu::CUDA_MEMCPY2D {
+            srcXInBytes: 0, srcY: 0, srcMemoryType: device, srcHost: std::ptr::null(),
+            srcDevice: src, srcArray: std::ptr::null_mut(), srcPitch: width,
+            dstXInBytes: 0, dstY: 0, dstMemoryType: device, dstHost: std::ptr::null_mut(),
+            dstDevice: dst, dstArray: std::ptr::null_mut(), dstPitch: pitch,
+            WidthInBytes: width, Height: rows,
+        };
+        unsafe { check(cu::cuMemcpy2DAsync_v2(&copy, self.stream), "cuMemcpy2DAsync") }
+    }
+
     pub fn dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
         self.bind();
         unsafe { check(cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.stream), "cuMemcpyDtoDAsync") }

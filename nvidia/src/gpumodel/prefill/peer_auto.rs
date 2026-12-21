@@ -93,8 +93,7 @@ impl PeerLink {
     }
 }
 
-pub(super) fn setup(main: &Gpu, aux: &Gpu, can_balance: bool, can_index: bool) -> (Option<PeerEvents>, Option<IndexPeer>) {
-    let Some(link) = PeerLink::probe(main, aux) else { return (None, None) };
+pub(super) fn setup(main: &Gpu, aux: &Gpu, link: PeerLink, can_balance: bool, can_index: bool) -> (Option<PeerEvents>, Option<IndexPeer>) {
     let balance = can_balance && link.allows("DSX_PREFILL_PEER_BALANCE");
     let events = (|| -> Result<PeerEvents> {
         Ok(PeerEvents {

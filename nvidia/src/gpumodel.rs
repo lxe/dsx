@@ -651,6 +651,7 @@ impl<'m> GpuModel<'m> {
         };
         // aux GPUs: every other probed GPU, each with its free memory minus headroom and its prefill buffers
         let mut aux_g: Vec<(Gpu, usize, bool, bool, f64)> = vec![]; // GPU, expert bytes, adaptive, streams prefill, link GB/s
+        let mut peer_plan = None;
         if pl.aux_gb != 0.0 {
             let main_bw = probe.iter().find(|p| p.ordinal == ordinal).map_or(0.0, |p| p.h2d_gbs);
             let others = probe.iter().filter(|p| p.ordinal != ordinal).count();
@@ -667,6 +668,14 @@ impl<'m> GpuModel<'m> {
                 let pre1 = if pl.prefill_chunk > 0 { prefill::aux_prefill_bytes(c, pl.prefill_chunk, stream) } else { 0 };
                 let (free, _) = ga.mem_info()?;
                 let bytes = if pl.aux_gb < 0.0 { free.saturating_sub((-pl.aux_gb * 1e9) as usize + pre1) } else { ((pl.aux_gb * 1e9) as usize).min(free.saturating_sub(pre1)) };
+                // A single peer can reserve attention scratch before we size its expert store.
+                let mut bytes = bytes;
+                if others == 1 && pl.prefill_chunk > 0 {
+                    let mut plan = prefill::PeerPlan::new(&gm.g, &ga, m, stream, true);
+                    let available = if pl.aux_gb < 0.0 { bytes } else { free.saturating_sub(pre1 + bytes) };
+                    bytes -= plan.reserve_attention(&gm, &ga, pl.prefill_chunk, max_ctx, available, pl.aux_gb < 0.0);
+                    peer_plan = Some(plan);
+                }
                 aux_g.push((ga, bytes, gm.adapt > 0 && adaptive, stream, p.h2d_gbs));
             }
             gm.g.bind();
@@ -814,7 +823,7 @@ impl<'m> GpuModel<'m> {
                     exp.enable_swaps(&ga, 1, max_raw)?;
                 }
                 tier_stores.push(crate::tier::StoreInfo { uuid: crate::gpu::uuid(ga.ordinal), name: ga.name.clone(), link_gbs: bw, tier_swaps: tier_moves, swaps: exp.swap_room() > 0 });
-                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&gm.g, &ga, m, pl.prefill_chunk, stream, bw, dual, gm.aux.is_empty())?) } else { None };
+                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&gm.g, &ga, m, pl.prefill_chunk, stream, bw, dual, gm.aux.is_empty(), peer_plan.take())?) } else { None };
                 msg += &format!(", GPU{} {} ({:.1} GB, {}{}, {bw:.1} GB/s link)", ga.ordinal, set.len(), exp.bytes as f64 / 1e9,
                                 if adaptive { "adaptive" } else if tier_moves { "static, tier moves" } else { "static" }, if stream { ", streams prefill experts" } else { "" });
                 gm.aux.push(Aux { g: ga, exp, pre, xdev: 0, adaptive, ev: vec![], tev: None });

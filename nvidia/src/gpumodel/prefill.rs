@@ -156,6 +156,7 @@ pub struct PrefillBufs {
 /// with a link as fast as the main GPU's also takes a share of the streamed experts (its own staging buffers, copies
 /// on its side stream), so both links carry the arena.
 pub struct AuxPrefill {
+    attention: Option<peer_attention::Attention>,
     x16: Buf,
     rows: Buf,
     wrow: Buf,
@@ -240,6 +241,7 @@ fn index_partition_bounds() {
 }
 
 mod peer_auto;
+mod peer_attention;
 
 struct PeerEvents {
     balance: bool,
@@ -248,9 +250,30 @@ struct PeerEvents {
     sum_read: crate::gpu::Event,
 }
 
+pub(super) struct PeerPlan {
+    link: Option<peer_auto::PeerLink>,
+    peer: Option<PeerEvents>,
+    index_peer: Option<IndexPeer>,
+    attention: Option<peer_attention::Attention>,
+}
+
+impl PeerPlan {
+    pub(super) fn new(main: &Gpu, g1: &Gpu, m: &Model, can_balance: bool, first: bool) -> Self {
+        let c = &m.cfg;
+        // Both halves must use the same arithmetic when comparing scores.
+        let can_index = main.nofma == g1.nofma && (c.idx_heads, c.idx_dim) == (32, 128);
+        let link = peer_auto::PeerLink::probe(main, g1);
+        let (peer, index_peer) = match link {
+            Some(link) => peer_auto::setup(main, g1, link, can_balance, can_index && first),
+            None => (None, None),
+        };
+        Self { link, peer, index_peer, attention: None }
+    }
+}
+
 impl AuxPrefill {
     /// `stream`: take a share of the streamed experts (link_gbs > 0 weighs it against the main GPU's link)
-    pub fn new(main: &Gpu, g1: &Gpu, m: &Model, tmax: usize, stream: bool, link_gbs: f64, dual: bool, first: bool) -> Result<AuxPrefill> {
+    pub fn new(main: &Gpu, g1: &Gpu, m: &Model, tmax: usize, stream: bool, link_gbs: f64, dual: bool, first: bool, plan: Option<PeerPlan>) -> Result<AuxPrefill> {
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let mut k = std::collections::HashMap::new();
@@ -258,13 +281,12 @@ impl AuxPrefill {
             k.insert(n, g1.kernel(n)?);
         }
         load_optional_kernels(g1, &mut k)?;
-        // Both halves must use the same arithmetic when comparing scores.
-        let can_index = main.nofma == g1.nofma && (c.idx_heads, c.idx_dim) == (32, 128);
-        let (peer, index_peer) = peer_auto::setup(main, g1, stream && dual, can_index && first);
+        let PeerPlan { peer, index_peer, attention, .. } = plan.unwrap_or_else(|| PeerPlan::new(main, g1, m, stream && dual, first));
         g1.bind();
         Ok(AuxPrefill {
             index_peer,
             peer,
+            attention,
             x16: g1.alloc(tmax * d * 2)?,
             rows: g1.alloc(tmax * 8 * 4)?,
             wrow: g1.alloc(tmax * 8 * 4)?,
@@ -1065,45 +1087,50 @@ impl GpuModel<'_> {
             }
             kcomp = c.idx_topk;
         }
-        // Finish every scratch user before Q overwrites the shared buffer. Indexer
-        // queries use qr, so delaying q_b leaves their values and all equations unchanged.
-        if pb.tmp.is_none() {
-            let l = &self.layers[li];
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
-            if let Some(lo) = &lora {
-                self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
-            }
-            self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
-        }
-        let _ = tn;
-        let l = &self.layers[li];
-        let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-        let cidx = rowp(pb.compidx.ptr, c.idx_topk, 4);
-        if self.prof.is_some() {
-            self.g.sync()?;
-        }
-        let tq = std::time::Instant::now();
-        if n > 8 {
-            // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
-            pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out(), n, nh, hd)?;
+        if let Some((aux, buffers, tp)) = peer_attention::select(&self.aux, li, n, r0) {
+            tp.run(self, &aux.g, buffers, pb, li, n, kcomp)?;
         } else {
-            self.sparse_attn_small(n, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out())?;
+            // Finish every scratch user before Q overwrites the shared buffer. Indexer
+            // queries use qr, so delaying q_b leaves their values and all equations unchanged.
+            if pb.tmp.is_none() {
+                let l = &self.layers[li];
+                self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+                if let Some(lo) = &lora {
+                    self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+                }
+                self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
+            }
+            let _ = tn;
+            let l = &self.layers[li];
+            let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
+            let cidx = rowp(pb.compidx.ptr, c.idx_topk, 4);
+            if self.prof.is_some() {
+                self.g.sync()?;
+            }
+            let tq = std::time::Instant::now();
+            if n > 8 {
+                // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
+                pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out(), n, nh, hd)?;
+            } else {
+                self.sparse_attn_small(n, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out())?;
+            }
+            if self.prof.is_some() {
+                self.g.sync()?;
+                *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
+            }
+            self.rope_rows(pb.attn_out(), nh, hd, compressed, posr, n, true)?;
+            if let Some(lo) = &lora {
+                self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
+            }
+            self.fake_fp8(pb.attn_out(), n * nh * hd)?;
+            // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
+            let gsz = nh * hd / c.o_groups;
+            for gi in 0..c.o_groups {
+                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
+                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+            }
         }
-        if self.prof.is_some() {
-            self.g.sync()?;
-            *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
-        }
-        self.rope_rows(pb.attn_out(), nh, hd, compressed, posr, n, true)?;
-        if let Some(lo) = &lora {
-            self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
-        }
-        self.fake_fp8(pb.attn_out(), n * nh * hd)?;
-        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
-        let gsz = nh * hd / c.o_groups;
-        for gi in 0..c.o_groups {
-            // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-            self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
-        }
+        let l = &self.layers[li];
         let nr = n * c.o_groups * c.o_lora;
         if let Some(lo) = &lora {
             self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
