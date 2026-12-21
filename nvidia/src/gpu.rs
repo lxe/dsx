@@ -8,6 +8,18 @@ use cudarc::driver::sys as cu;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
 
+// Require a margin over timing noise in both directions before opting in.
+fn peer_auto_fast(direct_ns: u128, staged_ns: u128) -> bool {
+    direct_ns > 0 && direct_ns * 10 <= staged_ns * 9
+}
+
+#[test]
+fn peer_auto_margin() {
+    assert!(peer_auto_fast(90, 100));
+    assert!(!peer_auto_fast(91, 100));
+    assert!(!peer_auto_fast(0, 0));
+}
+
 pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
     if r == cu::CUresult::CUDA_SUCCESS {
         return Ok(());
@@ -158,6 +170,7 @@ pub struct Gpu {
     pub name: String,
     pub sms: usize,
     pub arch: u32,
+    pub(crate) nofma: bool,
     ctx: cu::CUcontext,
     pub stream: cu::CUstream,
     /// second stream for copies that overlap the main stream (prefill expert streaming)
@@ -216,7 +229,7 @@ impl Gpu {
             };
             let mut module = std::ptr::null_mut();
             check(cu::cuModuleLoadData(&mut module, image.as_ptr() as *const c_void), "cuModuleLoadData")?;
-            Ok(Gpu { ordinal, name, sms, arch: (major * 10 + minor) as u32, ctx, stream, side, par, module, blas: Cell::new(std::ptr::null_mut()) })
+            Ok(Gpu { ordinal, name, sms, nofma, arch: (major * 10 + minor) as u32, ctx, stream, side, par, module, blas: Cell::new(std::ptr::null_mut()) })
         }
     }
 
@@ -411,6 +424,79 @@ impl Gpu {
             bail!("cublasSgemm: {st:?}");
         }
         Ok(())
+    }
+
+    /// Both transfers run on the main GPU stream, in order with its scratch-buffer users.
+    pub(crate) fn peer_copy(&self, peer: &Gpu, to_peer: bool, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        let (to, from) = if to_peer { (peer, self) } else { (self, peer) };
+        unsafe { check(cu::cuMemcpyPeerAsync(dst, to.ctx, src, from.ctx, bytes, self.stream), "cuMemcpyPeerAsync") }
+    }
+
+    /// Probe the exact stream and directions used by prefill. Undo only access we enabled.
+    pub(crate) fn probe_peer(&self, peer: &Gpu, auto: bool) -> Result<()> {
+        let mut enabled = Vec::new();
+        let result = (|| -> Result<()> {
+            for (a, b) in [(self, peer), (peer, self)] {
+                let mut can = 0;
+                unsafe {
+                    check(cu::cuDeviceCanAccessPeer(&mut can, a.ordinal, b.ordinal), "cuDeviceCanAccessPeer")?;
+                    anyhow::ensure!(can != 0, "GPU{} cannot access GPU{}", a.ordinal, b.ordinal);
+                    a.bind();
+                    match cu::cuCtxEnablePeerAccess(b.ctx, 0) {
+                        cu::CUresult::CUDA_SUCCESS => enabled.push((a, b)),
+                        cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => (),
+                        e => check(e, "cuCtxEnablePeerAccess")?,
+                    }
+                }
+            }
+            const N: usize = 256 * 1024;
+            let local = self.alloc(N * 4)?;
+            let remote = peer.alloc(N * 4)?;
+            let stage = if auto { Some(HostBuf::new(N * 4)?) } else { None };
+            for (to_peer, a, b, src, dst) in [(true, self, peer, local.ptr, remote.ptr),
+                                             (false, peer, self, remote.ptr, local.ptr)] {
+                let expected: Vec<u32> = (0..N as u32).map(|i| i.wrapping_mul(2654435761) ^ a.ordinal as u32).collect();
+                let mut got = vec![0u32; N];
+                a.htod_sync(src, &expected)?;
+                b.htod_sync(dst, &got)?;
+                self.peer_copy(peer, to_peer, dst, src, N * 4)?;
+                self.sync()?;
+                b.dtoh(&mut got, dst)?;
+                b.sync()?;
+                anyhow::ensure!(got == expected, "GPU{} -> GPU{} data mismatch", a.ordinal, b.ordinal);
+                if let Some(host) = &stage {
+                    // Compare the same payload and endpoints, including both legs of host staging.
+                    let (mut direct, mut staged) = ([0u128; 5], [0u128; 5]);
+                    for i in 0..direct.len() {
+                        let start = std::time::Instant::now();
+                        a.dtoh_ptr(host.host_ptr(), src, N * 4)?;
+                        a.sync()?;
+                        b.htod_ptr(dst, host.host_ptr(), N * 4)?;
+                        b.sync()?;
+                        staged[i] = start.elapsed().as_nanos();
+                        let start = std::time::Instant::now();
+                        self.peer_copy(peer, to_peer, dst, src, N * 4)?;
+                        self.sync()?;
+                        direct[i] = start.elapsed().as_nanos();
+                    }
+                    direct.sort_unstable();
+                    staged.sort_unstable();
+                    eprintln!("P2P GPU{} -> GPU{} 1 MiB median: direct={} ns host={} ns",
+                              a.ordinal, b.ordinal, direct[2], staged[2]);
+                    anyhow::ensure!(peer_auto_fast(direct[2], staged[2]), "less than 10% faster than host staging");
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (a,b) in enabled {
+                a.bind();
+                unsafe { cu::cuCtxDisablePeerAccess(b.ctx); }
+            }
+        }
+        self.bind();
+        result
     }
 
     pub fn dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {

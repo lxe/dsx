@@ -797,6 +797,7 @@ impl<'m> GpuModel<'m> {
             }
             let mut msg = format!("experts resident: GPU{ordinal} {} ({:.1} GB{})", sets[0].len(), gm.exp0.as_ref().map_or(0, |x| x.bytes) as f64 / 1e9,
                                   if tier_stores[0].tier_swaps { ", tier moves" } else { "" });
+            let dual = sets.iter().skip(1).filter(|s| !s.is_empty()).count() == 1;
             for ((ga, _, adaptive, stream, bw), set) in aux_g.into_iter().zip(sets.iter().skip(1)) {
                 if set.is_empty() {
                     continue;
@@ -813,7 +814,7 @@ impl<'m> GpuModel<'m> {
                     exp.enable_swaps(&ga, 1, max_raw)?;
                 }
                 tier_stores.push(crate::tier::StoreInfo { uuid: crate::gpu::uuid(ga.ordinal), name: ga.name.clone(), link_gbs: bw, tier_swaps: tier_moves, swaps: exp.swap_room() > 0 });
-                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&ga, m, pl.prefill_chunk, stream, bw)?) } else { None };
+                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&gm.g, &ga, m, pl.prefill_chunk, stream, bw, dual, gm.aux.is_empty())?) } else { None };
                 msg += &format!(", GPU{} {} ({:.1} GB, {}{}, {bw:.1} GB/s link)", ga.ordinal, set.len(), exp.bytes as f64 / 1e9,
                                 if adaptive { "adaptive" } else if tier_moves { "static, tier moves" } else { "static" }, if stream { ", streams prefill experts" } else { "" });
                 gm.aux.push(Aux { g: ga, exp, pre, xdev: 0, adaptive, ev: vec![], tev: None });
