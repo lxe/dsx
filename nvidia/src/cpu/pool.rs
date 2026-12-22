@@ -55,6 +55,7 @@ pub struct Pool {
     handles: Vec<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
     fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
@@ -66,12 +67,18 @@ pub fn pin_to(cpu: usize) -> bool {
 }
 
 /// restrict the calling thread to `cpus`
+#[cfg(unix)]
 pub fn pin_to_set(cpus: &[usize]) -> bool {
     let mut set = [0u64; 16];
     for &cpu in cpus {
         set[cpu / 64] |= 1 << (cpu % 64);
     }
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn pin_to_set(_cpus: &[usize]) -> bool {
+    false
 }
 
 // i7-12700K: CPUs 0-15 are the 8 P-cores (two threads each), 16-19 the E-cores. Every spinning thread gets a CPU
@@ -168,12 +175,18 @@ impl Topology {
 }
 
 /// the CPUs the calling thread may run on
+#[cfg(unix)]
 pub fn allowed_cpus() -> Vec<usize> {
     let mut set = [0u64; 16];
     if unsafe { sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) } != 0 {
         return ALL_CPUS.to_vec();
     }
     (0..set.len() * 64).filter(|&c| set[c / 64] >> (c % 64) & 1 == 1).collect()
+}
+
+#[cfg(not(unix))]
+pub fn allowed_cpus() -> Vec<usize> {
+    std::thread::available_parallelism().map(|n| (0..n.get()).collect()).unwrap_or_else(|_| ALL_CPUS.to_vec())
 }
 
 /// This machine's layout, read from the process affinity on first use. The first use must come before any thread

@@ -937,10 +937,12 @@ impl Drop for AlignedBuf {
 /// Reads byte ranges of a mapped GGUF with O_DIRECT, bypassing the page cache: the range (a slice of one of the
 /// file's mmaps) is widened to 4 KiB boundaries, read into a bounce buffer and copied out.
 struct DirectReader {
+    #[cfg(unix)]
     files: Vec<(usize, usize, std::fs::File)>, // (map start, map len, file opened with O_DIRECT)
 }
 
 impl DirectReader {
+    #[cfg(unix)]
     fn open(g: &crate::gguf::Gguf) -> Result<DirectReader> {
         use std::os::unix::fs::OpenOptionsExt;
         const O_DIRECT: i32 = 0o40000; // x86_64 Linux
@@ -952,6 +954,12 @@ impl DirectReader {
         Ok(DirectReader { files })
     }
 
+    #[cfg(not(unix))]
+    fn open(_g: &crate::gguf::Gguf) -> Result<DirectReader> {
+        Err(anyhow::anyhow!("O_DIRECT unavailable on this platform"))
+    }
+
+    #[cfg(unix)]
     fn read(&self, src: &[u8], dst: &mut [u8], bounce: &mut AlignedBuf) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         let p = src.as_ptr() as usize;
@@ -973,6 +981,11 @@ impl DirectReader {
         }
         dst.copy_from_slice(&b[off - a0..off - a0 + src.len()]);
         Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn read(&self, _src: &[u8], _dst: &mut [u8], _bounce: &mut AlignedBuf) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "O_DIRECT unavailable on this platform"))
     }
 }
 

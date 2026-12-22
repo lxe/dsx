@@ -286,7 +286,7 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
     let mut queue: std::collections::VecDeque<Job> = Default::default();
     let mut running: std::collections::HashMap<u64, Running> = Default::default();
     let mut next_id = 1u64;
-    let mut done = |engine: &mut dyn BatchEngine, running: &mut std::collections::HashMap<u64, Running>, id: u64, f: Option<Finish>, err: Option<String>| {
+    let done = |engine: &mut dyn BatchEngine, running: &mut std::collections::HashMap<u64, Running>, id: u64, f: Option<Finish>, err: Option<String>| {
         engine.finish(id);
         pend.fetch_sub(1, Ordering::SeqCst);
         if let Some(r) = running.remove(&id) {

@@ -40,6 +40,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -58,7 +59,9 @@ const REPORT_EVERY_SECS: u64 = 600;
 const TICK_MS: u64 = 200;
 const FOLD_EVERY_SECS: u64 = 10;
 pub const WARM_MAX_BYTES: u64 = 40 << 30;
+#[cfg(unix)]
 const MEM_RESERVE_BYTES: u64 = 16 << 30;
+#[cfg(unix)]
 const CGROUP_RESERVE_BYTES: u64 = 4 << 30;
 const SSD_MIN_FREE_BYTES: u64 = 20 << 30;
 pub const SSD_MAX_BYTES: u64 = 512 << 30;
@@ -945,11 +948,28 @@ impl Saved {
     }
 }
 
+fn mtime_secs(m: &std::fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        m.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        match m.modified() {
+            Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs() as i64,
+                Err(e) => -(e.duration().as_secs() as i64),
+            },
+            Err(_) => 0,
+        }
+    }
+}
+
 /// Identity of one file: canonical path, size, modification time.
 pub fn model_id(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match std::fs::metadata(path) {
-        Ok(m) => format!("{}|{}|{}", canon.display(), m.len(), m.mtime()),
+        Ok(m) => format!("{}|{}|{}", canon.display(), m.len(), mtime_secs(&m)),
         Err(_) => canon.display().to_string(),
     }
 }
@@ -1173,10 +1193,22 @@ fn dev_parts(dev: u64) -> (u64, u64) {
     (major, minor)
 }
 
+fn file_dev(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        Some(std::fs::metadata(path).ok()?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The sysfs directory of the block device holding `path`: by its device number, else (btrfs, overlay and others
 /// report an anonymous device number) by the source of its mount in /proc/self/mountinfo.
 fn block_sysfs(path: &Path) -> Option<PathBuf> {
-    let (ma, mi) = dev_parts(std::fs::metadata(path).ok()?.dev());
+    let (ma, mi) = dev_parts(file_dev(path)?);
     if let Ok(p) = std::fs::canonicalize(format!("/sys/dev/block/{ma}:{mi}")) {
         return Some(p);
     }
@@ -1220,12 +1252,13 @@ pub fn disk_key(path: &Path) -> Option<String> {
     if let Some(name) = block_sysfs(path).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
         return Some(format!("disk:{name}"));
     }
-    let (ma, mi) = dev_parts(std::fs::metadata(path).ok()?.dev());
+    let (ma, mi) = dev_parts(file_dev(path)?);
     Some(format!("disk:{ma}:{mi}"))
 }
 
 /// Read speed of the medium under `path` in MB/s: 32 reads of 2 MiB spread over the file, bypassing the page cache
 /// (O_DIRECT). None when the file is small or O_DIRECT is unavailable.
+#[cfg(unix)]
 pub fn measure_read_mb_s(path: &Path) -> Option<f64> {
     use std::os::unix::fs::OpenOptionsExt;
     const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o200000 } else { 0o40000 };
@@ -1256,6 +1289,12 @@ pub fn measure_read_mb_s(path: &Path) -> Option<f64> {
     (done >= 16 * CHUNK && s > 0.0).then(|| done as f64 / s / 1e6)
 }
 
+#[cfg(not(unix))]
+pub fn measure_read_mb_s(_path: &Path) -> Option<f64> {
+    None
+}
+
+#[cfg(unix)]
 #[repr(C)]
 struct StatVfs {
     bsize: u64,
@@ -1271,19 +1310,45 @@ struct StatVfs {
     namemax: u64,
     spare: [i32; 6],
 }
+#[cfg(unix)]
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
 }
 
+#[cfg(unix)]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let mut s: StatVfs = unsafe { std::mem::zeroed() };
     (unsafe { statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.bavail * s.frsize.max(1))
 }
 
+#[cfg(windows)]
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0).then_some(avail)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Bytes the page cache may still take: min(MemAvailable − reserve, cgroup headroom − reserve).
+#[cfg(unix)]
 pub fn ram_headroom() -> u64 {
     let avail = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -1300,10 +1365,17 @@ pub fn ram_headroom() -> u64 {
     room
 }
 
+#[cfg(not(unix))]
+pub fn ram_headroom() -> u64 {
+    0
+}
+
+#[cfg(unix)]
 const MADV_WILLNEED: i32 = 3;
 
 /// Fault the bytes into the page cache (one read per 4 KiB page); returns the bytes covered.
 pub fn touch(b: &[u8]) -> u64 {
+    #[cfg(unix)]
     if !b.is_empty() {
         let p = b.as_ptr() as usize;
         let start = p & !4095;
@@ -1365,12 +1437,22 @@ impl SsdBuffer {
                 }
             }
         }
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        // one writer: a second server on this model reads the model file instead (two would overwrite each other's entries)
-        const LOCK_EX_NB: i32 = 2 | 4;
-        if unsafe { flock(std::os::fd::AsRawFd::as_raw_fd(&file), LOCK_EX_NB) } != 0 {
-            return Err(std::io::Error::other("in use by another dsx process"));
-        }
+        #[cfg(unix)]
+        let file = {
+            let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+            // one writer: a second server on this model reads the model file instead (two would overwrite each other's entries)
+            const LOCK_EX_NB: i32 = 2 | 4;
+            if unsafe { flock(std::os::fd::AsRawFd::as_raw_fd(&f), LOCK_EX_NB) } != 0 {
+                return Err(std::io::Error::other("in use by another dsx process"));
+            }
+            f
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0) denies concurrent opens so a second server cannot overwrite entries
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path)?
+        };
         if !reuse {
             file.set_len(0)?;
         }
@@ -1416,7 +1498,7 @@ impl SsdBuffer {
         }
         let mut o = off;
         for p in parts {
-            self.file.write_all_at(p, o)?;
+            write_all_at(&self.file, p, o)?;
             o += p.len() as u64;
         }
         self.file.sync_data()?;
@@ -1454,14 +1536,36 @@ fn ssd_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
+fn write_all_at(file: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = &mut buf;
+        let _ = &mut off;
+        file.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_write(buf, off)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole buffer"));
+            }
+            buf = &buf[n..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+}
+
 /// Where to put the SSD buffer: the first writable directory on another, non-rotational device with room.
 pub fn ssd_dir(model: &Path) -> Option<PathBuf> {
-    let model_dev = std::fs::metadata(model).ok().map(|m| m.dev());
+    let model_dev = file_dev(model);
     ssd_dirs().into_iter().find(|d| {
         std::fs::create_dir_all(d).is_ok()
             && writable(d)
             && rotational(d) == Some(false)
-            && std::fs::metadata(d).ok().map(|m| m.dev()) != model_dev
+            && file_dev(d) != model_dev
             && free_bytes(d).is_some_and(|f| f > SSD_MIN_FREE_BYTES)
     })
 }
@@ -2283,6 +2387,7 @@ mod tests {
         drop(low);
         let other = open("other-model", 3 * 8192);
         assert!(!other.holds(5), "another model starts empty");
+        drop(other);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

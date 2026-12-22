@@ -91,6 +91,7 @@ impl SafeTensors {
     /// madvise(MADV_RANDOM) on every mapping: no readahead (the Engram tables are read 264 bytes at a time)
     pub fn advise_random(&self) {
         for m in self.maps.iter().flatten() {
+            #[cfg(unix)]
             let _ = m.advise(memmap2::Advice::Random);
         }
     }
