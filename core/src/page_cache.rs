@@ -6,6 +6,7 @@ use std::path::Path;
 /// Discard this process's PTEs for a read-only file mapping. The mapping stays valid; later reads fault the same
 /// bytes back in from the file. The file must not be modified while it is mapped.
 pub(crate) fn drop_map(m: &Mmap) {
+    #[cfg(unix)]
     let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
 }
 

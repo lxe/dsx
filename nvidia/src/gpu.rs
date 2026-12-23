@@ -750,6 +750,7 @@ impl Drop for HostBuf {
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
@@ -778,8 +779,11 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
         off += n;
         while huge && off < size && pressure() > 20.0 {
             if waited >= 60.0 {
-                const MADV_NOHUGEPAGE: i32 = 15;
-                unsafe { madvise((base + off) as *mut c_void, size - off, MADV_NOHUGEPAGE) };
+                #[cfg(unix)]
+                {
+                    const MADV_NOHUGEPAGE: i32 = 15;
+                    unsafe { madvise((base + off) as *mut c_void, size - off, MADV_NOHUGEPAGE) };
+                }
                 eprintln!("host buffer: memory pressure stayed high, 4 KiB pages for the last {:.1} GB", (size - off) as f64 / 1e9);
                 huge = false;
                 break;
@@ -794,6 +798,11 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
 }
 
 unsafe fn libc_madvise(p: *mut u8, len: usize) {
-    const MADV_HUGEPAGE: i32 = 14;
-    unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    #[cfg(unix)]
+    {
+        const MADV_HUGEPAGE: i32 = 14;
+        unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    }
+    #[cfg(not(unix))]
+    let _ = (p, len);
 }

@@ -341,6 +341,7 @@ impl Gguf {
     pub fn advise_random(&self, t: &TensorInfo) {
         let page = 4096u64;
         let start = t.offset / page * page;
+        #[cfg(unix)]
         let _ = self.maps[t.shard].advise_range(memmap2::Advice::Random, start as usize, (t.offset + t.bytes - start) as usize);
     }
 
@@ -489,7 +490,7 @@ pub fn split(src: &Path, prefix: &str, n: usize, name: Option<&str>, u32_arrays:
         let split_kv = 3u64;
         h.extend((if si == 0 { nkv as u64 + split_kv } else { split_kv + 1 }).to_le_bytes());
         if si == 0 {
-            h.extend(&kv_raw);
+            h.extend(kv_raw.iter().copied());
         } else {
             s64(&mut h, "general.alignment");
             h.extend(4u32.to_le_bytes());
@@ -542,7 +543,7 @@ pub fn merge(src: &Path, out: &Path) -> Result<()> {
     let map = &g.maps[0];
     let mut c = Cursor { b: map, p: 24 };
     let nkv0 = u64::from_le_bytes(map[16..24].try_into()?) as usize;
-    let (mut nkv, mut kv_raw) = (0u64, vec![]);
+    let (mut nkv, mut kv_raw): (u64, Vec<u8>) = (0u64, Vec::new());
     for _ in 0..nkv0 {
         let p0 = c.p;
         let k = c.string()?;
@@ -558,7 +559,7 @@ pub fn merge(src: &Path, out: &Path) -> Result<()> {
     h.extend(3u32.to_le_bytes());
     h.extend((g.order.len() as u64).to_le_bytes());
     h.extend(nkv.to_le_bytes());
-    h.extend(&kv_raw);
+    h.extend(kv_raw.iter().copied());
     let mut off = 0u64;
     for k in &g.order {
         let t = &g.tensors[k];

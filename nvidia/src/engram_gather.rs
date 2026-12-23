@@ -10,15 +10,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }
+#[cfg(unix)]
 const MADV_WILLNEED: i32 = 3;
+#[cfg(unix)]
 const PAGE: usize = 4096;
 /// rows a token gathers, at most (2 layers x 24 rows for DeepSeek-V4.1-Flash)
 const MAX_ROWS: usize = 256;
 
+#[cfg(unix)]
 fn pages(b: &[u8]) -> (*mut std::ffi::c_void, usize) {
     let a = b.as_ptr() as usize & !(PAGE - 1);
     let e = (b.as_ptr() as usize + b.len()).div_ceil(PAGE) * PAGE;
@@ -64,6 +68,7 @@ struct Shared {
     per: usize,
     layers: usize,
     dim: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
     willneed: bool,
     /// job: bumped after `rows`, `next` and `done` are set
     generation: AtomicU64,
@@ -186,6 +191,7 @@ impl Drop for EngramGather {
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn worker(sh: &Shared, w: usize, nw: usize, cpu: usize) {
     crate::cpu::pool::pin_to_set(&[cpu]);
     let hd = sh.dim;
@@ -212,6 +218,7 @@ fn worker(sh: &Shared, w: usize, nw: usize, cpu: usize) {
             }
         }
         let row_of = |i: usize| (i / sh.per, sh.rows[i].load(Relaxed) as usize);
+        #[cfg(unix)]
         if sh.willneed || sh.prof {
             // this worker's share of the token's rows (layer 1's first): DSX_PROF counts the ones not in the page cache
             // (rows another worker already copied count as cached), then the reads are queued before blocking on any
