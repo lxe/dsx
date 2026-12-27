@@ -691,11 +691,29 @@ impl HostBuf {
             if ptr.is_null() {
                 bail!("host alloc of {size} bytes failed");
             }
+            let want_huge = arena_hugepage_enabled(std::env::var("DSX_ARENA_HUGEPAGE").ok().as_deref());
+            if size > 1 << 30 {
+                let pages = if !want_huge { "4 KiB (DSX_ARENA_HUGEPAGE=0)" } else { "transparent huge (madvise)" };
+                eprintln!("host buffer: {:.1} GB in {pages} pages", size as f64 / 1e9);
+            }
             // hugepages, then zero on all cores: zeroing first (alloc_zeroed: posix_memalign + a one-thread memset,
             // 26 s for the 107.6 GB arena) faulted every page in as 4 KiB before the madvise, and 4 KiB pinned pages
             // copy to an RTX 3090 at 13.5 GB/s against 24.6 from hugepages (bench/pcie.cu)
-            libc_madvise(ptr, size);
-            fault_in_paced(ptr, size, align);
+            let mut huge_advised = false;
+            if cfg!(target_os = "linux") && want_huge {
+                match libc_madvise(ptr, size) {
+                    Ok(()) => {
+                        huge_advised = true;
+                        if size > 1 << 30 {
+                            eprintln!("host buffer: {:.1} GB MADV_HUGEPAGE advised (before cuMemHostRegister)", size as f64 / 1e9);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("host buffer: warning: MADV_HUGEPAGE failed for {:.1} GB: {e} (continuing with default pages)", size as f64 / 1e9);
+                    }
+                }
+            }
+            fault_in_paced(ptr, size, align, huge_advised);
             // PORTABLE | DEVICEMAP: usable from every context, and addressable by kernels (zero-copy)
             // one cuMemHostRegister of ~100 GB of hugepages raised memory pressure past systemd-oomd's limit within
             // half a minute (a 4 KiB-page buffer of the same size registers in ~8 s without it), so big buffers are
@@ -766,11 +784,11 @@ fn mem_pressure() -> f64 {
 /// threads stalling in compaction drove memory pressure past systemd-oomd's limit (50% for 20 s) and got the process
 /// killed; so between chunks this waits while /proc/pressure/memory's "some avg10" is above 20%, and after 60 s of
 /// waiting in total it gives up on hugepages (MADV_NOHUGEPAGE) for the rest.
-unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
+unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize, mut huge: bool) {
     use rayon::prelude::*;
     let pressure = mem_pressure;
     let (base, chunk) = (ptr as usize, 1usize << 30);
-    let (mut waited, mut huge) = (0f64, true);
+    let mut waited = 0f64;
     let mut off = 0;
     while off < size {
         let n = chunk.min(size - off);
@@ -793,7 +811,83 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
     }
 }
 
-unsafe fn libc_madvise(p: *mut u8, len: usize) {
+const LINUX_PAGE_SIZE: usize = 4096;
+
+/// Parse `DSX_ARENA_HUGEPAGE` (default enabled; `"0"`, `"false"`, `"off"` disable).
+pub fn arena_hugepage_enabled(raw: Option<&str>) -> bool {
+    crate::seats::parse_opt_out_env(raw)
+}
+
+/// Best-effort `madvise(MADV_HUGEPAGE)` on a page-aligned Linux buffer (called before `cuMemHostRegister`).
+#[cfg(target_os = "linux")]
+unsafe fn advise_hugepage_checked(p: *mut u8, len: usize, page_size: usize) -> std::io::Result<()> {
     const MADV_HUGEPAGE: i32 = 14;
-    unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    if p.is_null() || len == 0 || page_size == 0 || !(p as usize).is_multiple_of(page_size) || !len.is_multiple_of(page_size) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unaligned or empty buffer for MADV_HUGEPAGE (ptr={p:p}, len={len}, page_size={page_size})"),
+        ));
+    }
+    let rc = unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn advise_hugepage_checked(_p: *mut u8, _len: usize, _page_size: usize) -> std::io::Result<()> {
+    Ok(())
+}
+
+unsafe fn libc_madvise(p: *mut u8, len: usize) -> std::io::Result<()> {
+    unsafe { advise_hugepage_checked(p, len, LINUX_PAGE_SIZE) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod hugepage_tests {
+    use super::*;
+
+    /// The kernel's own word on a VmFlag of the mapping ("hg" = MADV_HUGEPAGE). No GPU is used.
+    fn has_vm_flag(p: *mut u8, flag: &str) -> bool {
+        let at = p as usize;
+        let mut inside = false;
+        for l in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+            if let Some((a, b)) = l.split_once(' ').and_then(|(r, _)| r.split_once('-')).and_then(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?))) {
+                inside = (a..b).contains(&at);
+            } else if inside && let Some(f) = l.strip_prefix("VmFlags:") {
+                return f.split_whitespace().any(|f| f == flag);
+            }
+        }
+        panic!("address not mapped");
+    }
+
+    #[test]
+    fn arena_hugepage_env_parsing() {
+        assert!(arena_hugepage_enabled(None));
+        assert!(arena_hugepage_enabled(Some("")));
+        assert!(arena_hugepage_enabled(Some("1")));
+        assert!(arena_hugepage_enabled(Some("true")));
+        assert!(arena_hugepage_enabled(Some("on")));
+        for off in ["0", "false", "FALSE", " off ", "Off"] {
+            assert!(!arena_hugepage_enabled(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn advise_hugepage_helper_validates_and_sets_vm_flag() {
+        let layout = std::alloc::Layout::from_size_align(2 << 20, 2 << 20).unwrap();
+        unsafe {
+            assert!(advise_hugepage_checked(std::ptr::null_mut(), 2 << 20, LINUX_PAGE_SIZE).is_err());
+            let p = std::alloc::alloc(layout);
+            assert!(!p.is_null());
+            assert!(advise_hugepage_checked(p, 0, LINUX_PAGE_SIZE).is_err());
+            assert!(advise_hugepage_checked(p.add(1), 4096, LINUX_PAGE_SIZE).is_err());
+            assert!(advise_hugepage_checked(p, 4095, LINUX_PAGE_SIZE).is_err());
+            advise_hugepage_checked(p, 2 << 20, LINUX_PAGE_SIZE).unwrap();
+            assert!(has_vm_flag(p, "hg"), "expected 'hg' VmFlag after MADV_HUGEPAGE");
+            std::alloc::dealloc(p, layout);
+        }
+    }
 }
