@@ -38,6 +38,15 @@ struct Cli {
     /// A request's `hesitation_penalty` field overrides it.
     #[arg(long, default_value_t = 0.0)]
     hesitation_penalty: f32,
+    /// Effort when omitted by the client (1..=100, low, medium, high, max or none)
+    #[arg(long, env = "DSX_REASONING_EFFORT_DEFAULT")]
+    reasoning_effort_default: Option<dsx::server::EffortDefault>,
+    /// Total reasoning tokens per turn across all thinking blocks (0 = unlimited)
+    #[arg(long, env = "DSX_THINKING_BUDGET", default_value_t = 0)]
+    thinking_budget: usize,
+    /// How to close an active thinking block when thinking_budget is reached (hard, ramp, inject, soft)
+    #[arg(long, env = "DSX_THINKING_BUDGET_CLOSURE", default_value = "soft")]
+    thinking_budget_closure: dsx::server::engine::ThinkingClosureMode,
     /// add CPU expert outputs ranked R or lower (0 = best of 6) one layer late; changes model numerics.
     /// T16 decode eval measured KL ~0.208 without deferral vs ~0.237 at R=3; speed depends on workload.
     /// Off unless set here or through DSX_DEFER=R.
@@ -203,6 +212,9 @@ async fn main() -> Result<()> {
         default_temperature: cli.temperature,
         default_top_p: cli.top_p,
         hesitation_penalty: cli.hesitation_penalty,
+        reasoning_effort_default: cli.reasoning_effort_default,
+        thinking_budget: cli.thinking_budget,
+        thinking_closure: cli.thinking_budget_closure,
         vision: cli.vision.is_some() && !cli.mock,
         api_key: cli.api_key.clone(),
         ..ServerConfig::default()
@@ -238,4 +250,70 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
 #[cfg(not(feature = "cuda"))]
 fn real(_: &Cli) -> Result<EngineHandle> {
     anyhow::bail!("built without the cuda feature: only --mock is available")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_defaults_from_env_and_flags() {
+        // Use a child so concurrent tests never see a modified process environment.
+        if std::env::var_os("DSX_TEST_THINKING_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::thinking_defaults_from_env_and_flags"])
+                .env("DSX_TEST_THINKING_CHILD", "1")
+                .env("DSX_REASONING_EFFORT_DEFAULT", "25")
+                .env("DSX_THINKING_BUDGET", "9")
+                .env("DSX_THINKING_BUDGET_CLOSURE", "inject")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cli = Cli::try_parse_from(["dsx-server"]).unwrap();
+        assert_eq!(cli.reasoning_effort_default.unwrap(), "25".parse().unwrap());
+        assert_eq!(cli.thinking_budget, 9);
+        assert_eq!(cli.thinking_budget_closure, dsx::server::engine::ThinkingClosureMode::Inject);
+        let cli = Cli::try_parse_from([
+            "dsx-server",
+            "--reasoning-effort-default",
+            "none",
+            "--thinking-budget",
+            "0",
+            "--thinking-budget-closure",
+            "ramp",
+        ])
+        .unwrap();
+        assert_eq!(cli.reasoning_effort_default.unwrap(), "none".parse().unwrap());
+        assert_eq!(cli.thinking_budget, 0);
+        assert_eq!(cli.thinking_budget_closure, dsx::server::engine::ThinkingClosureMode::Ramp);
+        for (flag, mode) in [
+            ("hard", dsx::server::engine::ThinkingClosureMode::Hard),
+            ("ramp", dsx::server::engine::ThinkingClosureMode::Ramp),
+            ("inject", dsx::server::engine::ThinkingClosureMode::Inject),
+            ("soft", dsx::server::engine::ThinkingClosureMode::Soft),
+        ] {
+            let cli = Cli::try_parse_from(["dsx-server", "--thinking-budget-closure", flag]).unwrap();
+            assert_eq!(cli.thinking_budget_closure, mode);
+        }
+        assert!(Cli::try_parse_from(["dsx-server", "--reasoning-effort-default", "101"]).is_err());
+        assert!(Cli::try_parse_from(["dsx-server", "--thinking-budget-closure", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn thinking_closure_defaults_to_soft_without_env() {
+        if std::env::var_os("DSX_TEST_CLOSURE_DEFAULT_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::thinking_closure_defaults_to_soft_without_env"])
+                .env("DSX_TEST_CLOSURE_DEFAULT_CHILD", "1")
+                .env_remove("DSX_THINKING_BUDGET_CLOSURE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cli = Cli::try_parse_from(["dsx-server"]).unwrap();
+        assert_eq!(cli.thinking_budget_closure, dsx::server::engine::ThinkingClosureMode::Soft);
+    }
 }

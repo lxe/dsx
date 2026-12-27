@@ -314,7 +314,7 @@ impl Real {
         let mut sampler = Sampler::from_params(p);
         let mut hes = p.hesitation.clone();
         let mut cached_push = |t: u32, _pos: usize| self.cached.push(t);
-        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
+        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, p.thinking_budget.clone(), logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
         profile_steps += if profile { steps } else { 0 };
         self.stats = GenStats { prefill: Some(prefill), decode: Some(td.elapsed()), cached_prompt_tokens: decision.start };
         if let Some((busy0, picks0, split0)) = counters0 {
@@ -913,7 +913,7 @@ fn multi_request(
             }
         }
     };
-    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, p.thinking_budget.clone(), logits, p.max_new, images_empty, emit, &mut push, prompt)?;
     let live_logits = raw;
     if let Some(sid) = session_id {
         cache.hit(sid);
@@ -1053,6 +1053,7 @@ fn decode_tokens(
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
     sampler: &mut Sampler,
     hes: &mut Option<super::engine::Hesitation>,
+    mut budget: Option<super::engine::ThinkingBudget>,
     logits: Vec<f32>,
     max_new: usize,
     spec_ok: bool,
@@ -1080,22 +1081,12 @@ fn decode_tokens(
                 wall = Some((now, emitted));
             }
             // raw model logits stay untouched; the hesitation penalty only mutates this token's sampling copy
-            let penalized = |raw: &Vec<f32>, hes: &Option<_>| -> Option<Vec<f32>> {
-                let h: &super::engine::Hesitation = hes.as_ref()?;
-                let mut sampling = raw.clone();
-                for &i in h.ids.iter() {
-                    if let Some(l) = sampling.get_mut(i as usize) {
-                        *l -= h.lambda;
-                    }
-                }
-                Some(sampling)
+            let penalized = |raw: &Vec<f32>, hes: &Option<super::engine::Hesitation>| -> Option<Vec<f32>> {
+                hes.as_ref().map(|h| h.penalize(raw))
             };
             let tok = match pending.take() {
                 Some(t) => t,
-                None => match penalized(&raw, &*hes) {
-                    Some(s) => sampler.sample(&s),
-                    None => sampler.sample(&raw),
-                },
+                None => sampler.sample_turn(&raw, hes, &mut budget),
             };
             if hes.as_ref().is_some_and(|h| tok == h.close) {
                 *hes = None;
@@ -1112,9 +1103,10 @@ fn decode_tokens(
                 break;
             }
             // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
+            // Per-token thinking budgets require host sampling on every step so drafts cannot cross a forced close.
             let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
             let want = match spec.as_deref_mut() {
-                Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
+                Some((_, ctl)) if gm.pos > 0 && spec_ok && budget.is_none() => ctl.choose(room),
                 _ => 0,
             };
             let drafted = match (want, spec.as_deref_mut()) {
