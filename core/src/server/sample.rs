@@ -1,6 +1,6 @@
 //! CPU token sampling on a logits vector: greedy at temperature 0, else temperature + top-p with a seeded RNG.
 
-use super::engine::GenParams;
+use super::engine::{GenParams, Hesitation, ThinkingBudget};
 
 /// splitmix64: tiny, seedable, good enough for sampling
 #[derive(Debug, Clone)]
@@ -30,6 +30,18 @@ pub struct Sampler {
     rng: Rng,
 }
 
+impl Hesitation {
+    pub fn penalize(&self, raw: &[f32]) -> Vec<f32> {
+        let mut sampling = raw.to_vec();
+        for &i in self.ids.iter() {
+            if let Some(l) = sampling.get_mut(i as usize) {
+                *l -= self.lambda;
+            }
+        }
+        sampling
+    }
+}
+
 impl Sampler {
     pub fn new(temperature: f32, top_p: f32, seed: Option<u64>) -> Self {
         let seed = seed.unwrap_or_else(|| {
@@ -51,6 +63,23 @@ impl Sampler {
 
     pub fn from_params(p: &GenParams) -> Self {
         Self::new(p.temperature, p.top_p, p.seed)
+    }
+
+    /// Both server decode paths use this before emitting a non-speculative token.
+    /// Never edit the raw logits: they may be reused by another request.
+    #[inline]
+    pub fn sample_turn(&mut self, raw: &[f32], hes: &mut Option<Hesitation>, budget: &mut Option<ThinkingBudget>) -> u32 {
+        let draining = budget.as_ref().is_some_and(ThinkingBudget::is_draining);
+        let penalized = if draining { None } else { hes.as_ref().map(|h| h.penalize(raw)) };
+        let logits = penalized.as_deref().unwrap_or(raw);
+        let tok = match budget {
+            Some(b) => b.sample(self, logits),
+            None => self.sample(logits),
+        };
+        if hes.as_ref().is_some_and(|h| tok == h.close) {
+            *hes = None;
+        }
+        tok
     }
 
     /// The sampling distribution: (token, weight) pairs and their total weight, or None for greedy. Only tokens within

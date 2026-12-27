@@ -19,8 +19,280 @@ pub struct GenParams {
     pub stop_token_ids: Vec<u32>,
     /// logit penalty on hesitation tokens while the model is reasoning (None = off)
     pub hesitation: Option<Hesitation>,
+    /// Fresh state per generation. Never stored with the prefix cache.
+    pub thinking_budget: Option<ThinkingBudget>,
     /// images in the prompt, in order (their spans already expanded in the prompt ids)
     pub images: std::sync::Arc<Vec<crate::vision::ImageInput>>,
+}
+
+/// How `ThinkingBudget` closes an active thinking block when its token budget runs out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingClosureMode {
+    Hard,
+    Ramp,
+    Inject,
+    #[default]
+    Soft,
+}
+
+impl ThinkingClosureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hard => "hard",
+            Self::Ramp => "ramp",
+            Self::Inject => "inject",
+            Self::Soft => "soft",
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkingClosureMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThinkingClosureMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "hard" => Ok(Self::Hard),
+            "ramp" => Ok(Self::Ramp),
+            "inject" => Ok(Self::Inject),
+            "soft" => Ok(Self::Soft),
+            _ => Err("expected one of: hard, ramp, inject, soft"),
+        }
+    }
+}
+
+/// Shared tokenizer-derived policy for soft-landing thinking budget closure.
+#[derive(Clone, Debug)]
+pub struct ThinkingClosePolicy {
+    pub mode: ThinkingClosureMode,
+    /// Logit bias added to `close` at the end of the ramp and throughout grace.
+    pub max_bias: f32,
+    pub ramp_frac: f32,
+    pub grace_frac: f32,
+    pub max_ramp_tokens: usize,
+    pub max_grace_tokens: usize,
+    /// Pre-tokenized wind-down phrase + `close`.
+    pub wind_down: Arc<[u32]>,
+    /// Pre-tokenized `"\n"` + `close`.
+    pub hard_nl_close: Arc<[u32]>,
+    /// Sorted, deduped vocab IDs ending in `\n\n` or `[.!?。！？]` + `\n`.
+    pub strong_end_ids: Arc<[u32]>,
+    /// Sorted, deduped vocab IDs ending in `\n`.
+    pub ends_with_nl_ids: Arc<[u32]>,
+    /// True if `wind_down[0]` is a pure-newline token so `start_drain` skips it when `last_tok` already ends in `\n`.
+    pub wind_down_starts_nl: bool,
+}
+
+impl ThinkingClosePolicy {
+    pub const DEFAULT_WIND_DOWN_TEXT: &str = "\n\nConsidering the limited time, I have to give the final answer now.\n";
+
+    pub fn default_max_bias(mode: ThinkingClosureMode) -> f32 {
+        match mode {
+            ThinkingClosureMode::Ramp => 10.0,
+            _ => 6.0,
+        }
+    }
+}
+
+fn sample_biased(sampler: &mut super::sample::Sampler, logits: &[f32], close: u32, bias: f32) -> u32 {
+    if bias > 0.0 && bias.is_finite() {
+        if let Some(&base) = logits.get(close as usize) {
+            let mut biased = logits.to_vec();
+            biased[close as usize] = base + bias;
+            return sampler.sample(&biased);
+        }
+    }
+    sampler.sample(logits)
+}
+
+/// Counts content tokens across all reasoning blocks in one assistant turn.
+#[derive(Clone, Debug)]
+pub struct ThinkingBudget {
+    limit: usize,
+    open: u32,
+    close: u32,
+    in_think: bool,
+    think_tokens_used: usize,
+    forced_closed: bool,
+    policy: Option<Arc<ThinkingClosePolicy>>,
+    grace_used: usize,
+    last_tok: Option<u32>,
+    draining: Option<(Arc<[u32]>, usize)>,
+}
+
+impl ThinkingBudget {
+    pub fn new(limit: usize, enabled: bool, markers: Option<(u32, u32)>, prompt: &[u32]) -> Option<Self> {
+        Self::new_with_policy(limit, enabled, markers, prompt, None)
+    }
+
+    pub fn new_with_policy(
+        limit: usize,
+        enabled: bool,
+        markers: Option<(u32, u32)>,
+        prompt: &[u32],
+        policy: Option<Arc<ThinkingClosePolicy>>,
+    ) -> Option<Self> {
+        let (open, close) = markers?;
+        (enabled && limit > 0).then_some(Self {
+            limit,
+            open,
+            close,
+            in_think: prompt.last() == Some(&open),
+            think_tokens_used: 0,
+            forced_closed: false,
+            policy,
+            grace_used: 0,
+            last_tok: prompt.last().copied(),
+            draining: None,
+        })
+    }
+
+    /// True while emitting queued wind-down tokens before forcing `close`.
+    pub fn is_draining(&self) -> bool {
+        self.draining.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_snapshot(&self) -> (bool, usize, bool, usize) {
+        (self.in_think, self.think_tokens_used, self.forced_closed, self.grace_used)
+    }
+
+    fn ramp_tokens(&self, policy: &ThinkingClosePolicy) -> usize {
+        ((self.limit as f32 * policy.ramp_frac) as usize).min(policy.max_ramp_tokens).min(self.limit)
+    }
+
+    fn grace_tokens(&self, policy: &ThinkingClosePolicy) -> usize {
+        ((self.limit as f32 * policy.grace_frac) as usize).min(policy.max_grace_tokens)
+    }
+
+    fn start_drain(&mut self, queue: Arc<[u32]>, skip_leading_nl: bool) -> u32 {
+        let mut pos = 0;
+        if skip_leading_nl
+            && queue.len() > 1
+            && self.last_tok.is_some_and(|t| {
+                self.policy.as_ref().is_some_and(|p| p.ends_with_nl_ids.binary_search(&t).is_ok())
+            })
+        {
+            pos = 1;
+        }
+        self.draining = Some((queue, pos));
+        self.pop_drain()
+    }
+
+    fn pop_drain(&mut self) -> u32 {
+        let (queue, pos) = self.draining.as_mut().expect("draining");
+        let tok = queue.get(*pos).copied().unwrap_or(self.close);
+        *pos += 1;
+        self.last_tok = Some(tok);
+        if *pos >= queue.len() {
+            self.draining = None;
+            self.in_think = false;
+            self.forced_closed = true;
+        }
+        tok
+    }
+
+    /// Sample the next token while enforcing the thinking budget and soft-landing closure policy.
+    pub fn sample(&mut self, sampler: &mut super::sample::Sampler, logits: &[f32]) -> u32 {
+        // 1. Continue draining an active wind-down sequence without incrementing `think_tokens_used`.
+        if self.draining.is_some() {
+            return self.pop_drain();
+        }
+        // 2. After a forced close, never reopen a thinking block.
+        if self.forced_closed {
+            let mut masked = logits.to_vec();
+            if let Some(l) = masked.get_mut(self.open as usize) {
+                *l = f32::NEG_INFINITY;
+            }
+            let token = sampler.sample(&masked);
+            // Even a degenerate distribution must not reopen the block.
+            let token = if token == self.open { self.close } else { token };
+            self.last_tok = Some(token);
+            return token;
+        }
+        // 3. Outside a thinking block: sample normally and watch for reopening.
+        if !self.in_think {
+            let token = sampler.sample(logits);
+            if token == self.open {
+                self.in_think = true;
+            }
+            self.last_tok = Some(token);
+            return token;
+        }
+        // 4. Inside a thinking block at or past budget: apply closure policy.
+        if self.think_tokens_used >= self.limit {
+            let Some(policy) = self.policy.clone() else {
+                self.in_think = false;
+                self.forced_closed = true;
+                self.last_tok = Some(self.close);
+                return self.close;
+            };
+            if matches!(policy.mode, ThinkingClosureMode::Hard) || self.limit < 64 {
+                self.in_think = false;
+                self.forced_closed = true;
+                self.last_tok = Some(self.close);
+                return self.close;
+            }
+            if matches!(policy.mode, ThinkingClosureMode::Inject) {
+                return self.start_drain(policy.wind_down.clone(), policy.wind_down_starts_nl);
+            }
+            // Ramp | Soft
+            let (queue, skip_nl) = match policy.mode {
+                ThinkingClosureMode::Soft => (policy.wind_down.clone(), policy.wind_down_starts_nl),
+                ThinkingClosureMode::Ramp => (policy.hard_nl_close.clone(), false),
+                ThinkingClosureMode::Hard | ThinkingClosureMode::Inject => unreachable!(),
+            };
+            let grace_limit = self.grace_tokens(&policy);
+            let at_strong_end = self.last_tok.is_some_and(|t| policy.strong_end_ids.binary_search(&t).is_ok());
+            if self.grace_used >= grace_limit || at_strong_end {
+                return self.start_drain(queue, skip_nl);
+            }
+            self.grace_used += 1;
+            let token = sample_biased(sampler, logits, self.close, policy.max_bias);
+            self.last_tok = Some(token);
+            if token == self.close {
+                // Natural close during grace: keep `forced_closed == false`.
+                self.in_think = false;
+            }
+            return token;
+        }
+        // 5. Inside ramp window [limit - ramp_tokens, limit) for Ramp | Soft.
+        if let Some(policy) = self.policy.as_ref() {
+            if self.limit >= 64 && matches!(policy.mode, ThinkingClosureMode::Ramp | ThinkingClosureMode::Soft) {
+                let ramp_tokens = self.ramp_tokens(policy);
+                let ramp_start = self.limit - ramp_tokens;
+                if ramp_tokens > 0 && self.think_tokens_used >= ramp_start {
+                    let progress = ((self.think_tokens_used - ramp_start + 1) as f32 / ramp_tokens as f32).clamp(0.0, 1.0);
+                    let token = sample_biased(sampler, logits, self.close, policy.max_bias * progress);
+                    if token == self.open {
+                        self.in_think = true;
+                    } else if token == self.close {
+                        self.in_think = false;
+                    } else {
+                        self.think_tokens_used += 1;
+                    }
+                    self.last_tok = Some(token);
+                    return token;
+                }
+            }
+        }
+        // 6. Normal thinking before ramp (zero copy).
+        let token = sampler.sample(logits);
+        if token == self.open {
+            self.in_think = true;
+        } else if token == self.close {
+            self.in_think = false;
+        } else {
+            self.think_tokens_used += 1;
+        }
+        self.last_tok = Some(token);
+        token
+    }
 }
 
 /// Subtract `lambda` from the logits of `ids` until `close` (`</think>`) is generated.

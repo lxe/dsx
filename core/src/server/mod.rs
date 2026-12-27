@@ -7,6 +7,9 @@ pub mod engine;
 pub mod mock;
 pub mod sample;
 pub mod webui;
+mod thinking;
+pub use thinking::EffortDefault;
+use thinking::Api;
 
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
@@ -52,6 +55,12 @@ pub struct ServerConfig {
     pub default_top_p: f32,
     /// hesitation-token logit penalty while reasoning; 0 = off. Requests can set `hesitation_penalty`.
     pub hesitation_penalty: f32,
+    /// effort when omitted by the client (1..=100, low, medium, high, max or none)
+    pub reasoning_effort_default: Option<EffortDefault>,
+    /// total reasoning tokens per turn across all thinking blocks (0 = unlimited)
+    pub thinking_budget: usize,
+    /// how to close an active thinking block when `thinking_budget` is reached
+    pub thinking_closure: engine::ThinkingClosureMode,
     /// the engine has the vision tower loaded: image inputs are accepted
     pub vision: bool,
     /// required from every API request, as `Authorization: Bearer <key>` or `x-api-key: <key>`; None = open
@@ -69,6 +78,9 @@ impl Default for ServerConfig {
             default_temperature: 1.0,
             default_top_p: 1.0,
             hesitation_penalty: 0.0,
+            reasoning_effort_default: None,
+            thinking_budget: 0,
+            thinking_closure: engine::ThinkingClosureMode::Soft,
             vision: false,
             api_key: None,
             keepalive: Duration::from_secs(10),
@@ -84,6 +96,7 @@ pub struct AppState {
     /// single-token spellings of HESITATION_WORDS, and the reasoning delimiters
     hes_ids: Arc<Vec<u32>>,
     think: Option<(u32, u32)>,
+    thinking_policy: Option<Arc<engine::ThinkingClosePolicy>>,
 }
 
 /// Words a quantized model over-uses when it second-guesses itself (Lotfi et al., arXiv 2606.00206). Each is
@@ -112,7 +125,7 @@ impl AppState {
             }
             None => tracing::info!("api key: none, the API is open to anyone who can reach the port"),
         }
-        let stop_ids = STOP_TOKENS
+        let stop_ids: Vec<u32> = STOP_TOKENS
             .iter()
             .map(|t| tok.token_to_id(t).ok_or_else(|| anyhow::anyhow!("tokenizer has no {t} token: not a DeepSeek V4.1 tokenizer?")))
             .collect::<anyhow::Result<_>>()?;
@@ -131,8 +144,21 @@ impl AppState {
         hes.sort_unstable();
         hes.dedup();
         let think = tok.token_to_id("<think>").zip(tok.token_to_id("</think>"));
+        let thinking_policy = think.map(|(open, close)| {
+            let p = thinking::build_close_policy(&tok, cfg.thinking_closure, open, close, &stop_ids);
+            tracing::info!(
+                mode = %p.mode,
+                max_bias = p.max_bias,
+                wind_down_tokens = p.wind_down.len(),
+                wind_down_starts_nl = p.wind_down_starts_nl,
+                strong_end_tokens = p.strong_end_ids.len(),
+                ends_with_nl_tokens = p.ends_with_nl_ids.len(),
+                "thinking closure policy"
+            );
+            p
+        });
         tracing::info!(tokens = hes.len(), "hesitation penalty: {} tokens, default {}", hes.len(), cfg.hesitation_penalty);
-        Ok(Arc::new(Self { engine, tok, cfg, stop_ids, hes_ids: Arc::new(hes), think }))
+        Ok(Arc::new(Self { engine, tok, cfg, stop_ids, hes_ids: Arc::new(hes), think, thinking_policy }))
     }
 }
 
@@ -202,78 +228,63 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ConversionError> {
     serde_json::from_slice(body).map_err(|e| ConversionError::bad_request(format!("invalid JSON request: {e}")))
 }
 
+struct Parsed<T> {
+    req: T,
+    hesitation: Option<f32>,
+    effort: Option<u8>,
+    budget: usize,
+}
+
 /// parse, filling in this server's model name when the request has none (llama.cpp's web UI omits it in
 /// single-model mode; there is only one model here anyway)
-fn parse_with_model<T: DeserializeOwned>(st: &AppState, body: &[u8]) -> Result<T, ConversionError> {
+fn parse_with_model<T: DeserializeOwned>(st: &AppState, body: &[u8], api: Api) -> Result<Parsed<T>, ConversionError> {
     let mut v: serde_json::Value = parse(body)?;
     if let Some(o) = v.as_object_mut() {
         if !o.get("model").is_some_and(|m| m.as_str().is_some_and(|s| !s.is_empty())) {
             o.insert("model".into(), json!(st.cfg.model_name));
         }
     }
-    serde_json::from_value(v).map_err(|e| ConversionError::bad_request(format!("invalid JSON request: {e}")))
-}
-
-/// llama.cpp's thinking switches on a chat request, mapped to the DeepSeek fields when those are absent:
-/// chat_template_kwargs.enable_thinking (llama.cpp's web UI) or a boolean "thinking" -> thinking.type, and
-/// chat_template_kwargs.reasoning_effort -> reasoning_effort
-fn llama_thinking_compat(body: &[u8]) -> Result<Vec<u8>, ConversionError> {
-    let mut v: serde_json::Value = parse(body)?;
-    let Some(o) = v.as_object_mut() else { return Ok(body.to_vec()) };
-    let kwargs = o.get("chat_template_kwargs").cloned().unwrap_or_default();
-    let on = match o.get("thinking") {
-        Some(t) => t.as_bool(),
-        None => kwargs["enable_thinking"].as_bool(),
-    };
-    if let Some(on) = on {
-        o.insert("thinking".into(), json!({"type": if on { "enabled" } else { "disabled" }}));
-    }
-    if !o.contains_key("reasoning_effort") {
-        if let Some(effort) = kwargs["reasoning_effort"].as_str() {
-            o.insert("reasoning_effort".into(), json!(effort));
-        }
-    }
-    Ok(serde_json::to_vec(&v).expect("a JSON value serializes"))
+    let effort = thinking::normalize(&mut v, api, st.cfg.reasoning_effort_default.as_ref())?;
+    let budget = thinking::budget(&v, st.cfg.thinking_budget)?;
+    let hesitation = v.get("hesitation_penalty").and_then(|x| x.as_f64()).map(|x| x as f32);
+    let req = serde_json::from_value(v).map_err(|e| ConversionError::bad_request(format!("invalid JSON request: {e}")))?;
+    Ok(Parsed { req, hesitation, effort, budget })
 }
 
 // ---- routes
 
 async fn chat_completions(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
     let e = |err| ApiError(Proto::OpenAi, err);
-    let hes = hesitation_override(&body);
-    let body = llama_thinking_compat(&body).map_err(e)?;
-    let req: ChatCompletionRequest = parse_with_model(&st, &body).map_err(e)?;
-    let (seed, include_usage) = (req.seed, req.include_usage());
-    let conv = req.convert(ConversionOptions::default()).map_err(e)?;
+    let p: Parsed<ChatCompletionRequest> = parse_with_model(&st, &body, Api::Chat).map_err(e)?;
+    let (seed, include_usage) = (p.req.seed, p.req.include_usage());
+    let conv = p.req.convert(ConversionOptions::default()).map_err(e)?;
     let streaming = conv.stream;
-    run::<ChatCompletionRequest>(st, conv, "chatcmpl-", seed, hes, |g| if streaming { g.with_include_usage(include_usage) } else { g })
+    run::<ChatCompletionRequest>(st, conv, "chatcmpl-", seed, p.hesitation, p.effort, p.budget, |g| if streaming { g.with_include_usage(include_usage) } else { g })
         .await
         .map_err(e)
 }
 
 async fn messages(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
     let e = |err| ApiError(Proto::Anthropic, err);
-    let hes = hesitation_override(&body);
-    let req: MessagesRequest = parse_with_model(&st, &body).map_err(e)?;
-    let conv = req.convert(ConversionOptions::default()).map_err(e)?;
-    run::<MessagesRequest>(st, conv, "msg_", None, hes, |g| g).await.map_err(e)
+    let p: Parsed<MessagesRequest> = parse_with_model(&st, &body, Api::Messages).map_err(e)?;
+    let conv = p.req.convert(ConversionOptions::default()).map_err(e)?;
+    run::<MessagesRequest>(st, conv, "msg_", None, p.hesitation, p.effort, p.budget, |g| g).await.map_err(e)
 }
 
 async fn responses(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
     let e = |err| ApiError(Proto::OpenAi, err);
-    let hes = hesitation_override(&body);
-    let req: ResponsesRequest = parse_with_model(&st, &body).map_err(e)?;
-    let custom = req.custom_tool_names();
-    let conv = req.convert(ConversionOptions::default()).map_err(e)?;
-    run::<ResponsesRequest>(st, conv, "resp_", None, hes, move |g| g.with_custom_tool_names(custom)).await.map_err(e)
+    let p: Parsed<ResponsesRequest> = parse_with_model(&st, &body, Api::Responses).map_err(e)?;
+    let custom = p.req.custom_tool_names();
+    let conv = p.req.convert(ConversionOptions::default()).map_err(e)?;
+    run::<ResponsesRequest>(st, conv, "resp_", None, p.hesitation, p.effort, p.budget, move |g| g.with_custom_tool_names(custom)).await.map_err(e)
 }
 
 /// Anthropic token counting: the exact prompt length this server would prefill.
 async fn count_tokens(State(st): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
     let e = |err| ApiError(Proto::Anthropic, err);
-    let req: MessagesRequest = parse_with_model(&st, &body).map_err(e)?;
-    let conv = req.convert(ConversionOptions::default()).map_err(e)?;
-    let (ids, _) = encode(&st, &conv).map_err(e)?;
+    let p: Parsed<MessagesRequest> = parse_with_model(&st, &body, Api::Messages).map_err(e)?;
+    let conv = p.req.convert(ConversionOptions::default()).map_err(e)?;
+    let (ids, _) = encode_effort(&st, &conv, p.effort).map_err(e)?;
     Ok(axum::Json(json!({"input_tokens": ids.len()})).into_response())
 }
 
@@ -296,14 +307,16 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
 type Gen<T> = <<T as ProtocolRequest>::Response as ProtocolResponse>::ChunkGenerator;
 type Chunk<T> = <Gen<T> as ChunkGenerator>::Chunk;
 
-/// Per-request `hesitation_penalty` (a dsx extension field; the protocol parsers ignore unknown fields).
-fn hesitation_override(body: &[u8]) -> Option<f32> {
-    serde_json::from_slice::<serde_json::Value>(body).ok()?.get("hesitation_penalty")?.as_f64().map(|v| v as f32)
-}
-
 /// Render + tokenize the conversation (V4.1 template). Rejects images.
 pub fn encode(st: &AppState, conv: &ConversationRequest) -> Result<(Vec<u32>, Vec<ImageInput>), ConversionError> {
-    let rendered = DeepseekV41Encoding::new().render_conversation(&conv.conversation);
+    encode_effort(st, conv, None)
+}
+
+fn encode_effort(st: &AppState, conv: &ConversationRequest, effort: Option<u8>) -> Result<(Vec<u32>, Vec<ImageInput>), ConversionError> {
+    let mut rendered = DeepseekV41Encoding::new().render_conversation(&conv.conversation);
+    if let Some(n) = effort.filter(|_| conv.conversation.thinking_mode) {
+        thinking::set_score(&mut rendered, n)?;
+    }
     if !rendered.image_sources.is_empty() && !st.cfg.vision {
         return Err(ConversionError::bad_request(format!(
             "this server was started without the vision weights (--vision); the request has {} image(s)",
@@ -336,13 +349,15 @@ async fn run<T>(
     id_prefix: &str,
     seed: Option<u64>,
     hesitation: Option<f32>,
+    effort: Option<u8>,
+    budget: usize,
     configure: impl FnOnce(Gen<T>) -> Gen<T>,
 ) -> Result<Response, ConversionError>
 where
     T: ProtocolRequest,
     Chunk<T>: Serialize + Send,
 {
-    let (prompt, images) = encode(&st, &conv)?;
+    let (prompt, images) = encode_effort(&st, &conv, effort)?;
     let cfg = &st.cfg;
     let lambda = hesitation.unwrap_or(cfg.hesitation_penalty);
     let hesitation = match st.think {
@@ -365,13 +380,17 @@ where
         seed,
         stop_token_ids: st.stop_ids.clone(),
         hesitation,
+        thinking_budget: engine::ThinkingBudget::new_with_policy(budget, conv.conversation.thinking_mode, st.think, &prompt, st.thinking_policy.clone()),
         images: Arc::new(images),
     };
     let id = engine::request_id(id_prefix);
     let model = conv.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| cfg.model_name.clone());
     let c = &conv.conversation;
+    let named_effort = effort.is_none().then(|| tracing::field::debug(&c.reasoning_effort));
     tracing::info!(
-        %id, %model, stream = conv.stream, thinking = c.thinking_mode, effort = ?c.reasoning_effort,
+        %id, %model, stream = conv.stream, thinking = c.thinking_mode, effort = named_effort, reasoning_effort = effort,
+        thinking_budget = params.thinking_budget.as_ref().map(|_| budget),
+        thinking_closure = params.thinking_budget.as_ref().map(|_| cfg.thinking_closure.as_str()),
         messages = c.messages.len(), tools = c.tools.len(), temperature = params.temperature, top_p = params.top_p, hesitation = params.hesitation.as_ref().map_or(0.0, |h| h.lambda),
         "request"
     );
@@ -383,6 +402,9 @@ where
     let timing = Arc::new(Mutex::new(Timing::new()));
     let inference = inference_stream(rx, n_prompt, failed.clone(), timing.clone());
 
+    // Responses echoes the request settings. Keep the recipe's conversion placeholder
+    // out of response objects, including the snapshots carried by SSE events.
+    let echo_effort = effort.filter(|_| id_prefix == "resp_");
     if !conv.stream {
         let mut resp = T::Response::new(id, model, now(), n_prompt, 0);
         let mut chunks = pin!(processor.process(inference));
@@ -392,13 +414,26 @@ where
         if let Some(err) = failed.lock().unwrap().take() {
             return Err(ConversionError::internal(format!("engine error: {err}")));
         }
+        if let Some(n) = echo_effort {
+            let mut value = serde_json::to_value(resp).map_err(|e| ConversionError::internal(e.to_string()))?;
+            value["reasoning"]["effort"] = json!(n);
+            return Ok(axum::Json(value).into_response());
+        }
         return Ok(axum::Json(resp).into_response());
     }
 
-    let events = processor.process(inference).map(|chunk| {
+    let events = processor.process(inference).map(move |chunk| {
         let chunk = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
-        let data = serde_json::to_string(&chunk).map_err(std::io::Error::other)?;
-        Ok::<_, std::io::Error>(match <T::Response as ProtocolResponse>::chunk_event_type(&chunk) {
+        let event = <T::Response as ProtocolResponse>::chunk_event_type(&chunk);
+        let data = match (echo_effort, event) {
+            (Some(n), Some("response.created" | "response.in_progress" | "response.completed" | "response.incomplete")) => {
+                let mut value = serde_json::to_value(&chunk).map_err(std::io::Error::other)?;
+                value["response"]["reasoning"]["effort"] = json!(n);
+                value.to_string()
+            }
+            _ => serde_json::to_string(&chunk).map_err(std::io::Error::other)?,
+        };
+        Ok::<_, std::io::Error>(match event {
             Some(ev) => format!("event: {ev}\ndata: {data}\n\n"),
             None => format!("data: {data}\n\n"),
         })

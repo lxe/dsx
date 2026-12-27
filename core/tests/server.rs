@@ -482,3 +482,94 @@ async fn usage_reports_cached_prompt_tokens() {
     let m = post_json(&base, "/v1/messages", json!({"model": "m", "max_tokens": 64, "messages": msgs})).await;
     assert_eq!(m["usage"]["cache_read_input_tokens"], 7);
 }
+
+/// Capture the actual token IDs and per-request sampling state at the HTTP/engine boundary.
+struct Capture(std::sync::mpsc::Sender<(Vec<u32>, dsx_core::server::GenParams)>);
+
+impl dsx_core::server::Engine for Capture {
+    fn generate(&mut self, prompt: &[u32], p: &dsx_core::server::GenParams, _: &mut dyn FnMut(u32) -> bool) -> anyhow::Result<dsx_core::server::Finish> {
+        self.0.send((prompt.to_vec(), p.clone()))?;
+        Ok(dsx_core::server::Finish::Stop)
+    }
+}
+
+#[tokio::test]
+async fn exact_effort_prompt_and_budget_on_all_routes() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine = EngineHandle::spawn(move || Ok(Box::new(Capture(tx)))).unwrap();
+    let tok = tokenizer();
+    let cfg = ServerConfig { reasoning_effort_default: Some("25".parse().unwrap()), thinking_budget: 2, ..Default::default() };
+    let st = AppState::new(engine, tok.clone(), cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dsx_core::server::serve(listener, st));
+    let chat = "/v1/chat/completions";
+    let messages = json!([{"role":"user","content":"Hello"}]);
+    let check = |score: u8, budget: bool| {
+        let (ids, params) = rx.try_recv().unwrap();
+        assert_eq!(params.thinking_budget.is_some(), budget);
+        let text = tok.decode(&ids, false).unwrap();
+        if score == 0 {
+            assert!(!text.contains("Reasoning Effort:"));
+            assert!(text.ends_with("</think>"));
+        } else {
+            assert_eq!(text, format!("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: {score} (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>"));
+            assert_eq!(ids.last(), tok.token_to_id("<think>").as_ref());
+        }
+        ids
+    };
+    for n in [1, 25, 50, 75, 100] {
+        post_json(&base, chat, json!({"messages":messages,"reasoning_effort":n})).await;
+        let ids = check(n, true);
+        post_json(&base, chat, json!({"messages":messages,"chat_template_kwargs":{"reasoning_effort":n.to_string()}})).await;
+        assert_eq!(ids, check(n, true));
+        let reply = post_json(&base, "/v1/responses", json!({"input":"Hello","reasoning":{"effort":n},"max_thinking_tokens":0})).await;
+        assert_eq!(reply["reasoning"]["effort"], n);
+        assert_eq!(ids, check(n, false));
+    }
+    for (alias, n) in [("none",0),("minimal",50),("low",50),("medium",75),("high",75),("xhigh",75),("max",100)] {
+        post_json(&base, chat, json!({"messages":messages,"reasoning_effort":alias})).await;
+        check(n, n != 0);
+    }
+    post_json(&base, chat, json!({"messages":messages,"thinking_token_budget":0})).await;
+    check(25, false);
+    post_json(&base, chat, json!({"messages":messages,"thinking":false,"reasoning_effort":1})).await;
+    check(0, false);
+    post_json(&base, "/v1/messages", json!({"messages":messages,"max_tokens":20,"max_thinking_tokens":1})).await;
+    check(25, true);
+}
+
+#[tokio::test]
+async fn bad_effort_and_budget_return_400() {
+    let base = start(MockMode::Scripted, 0).await;
+    let messages = json!([{"role":"user","content":"Hello"}]);
+    for n in [json!(0), json!(101), json!(-5), json!("abc"), json!(1.5), json!("0"), json!("101")] {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages":messages,"reasoning_effort":n})),
+            ("/v1/chat/completions", json!({"messages":messages,"chat_template_kwargs":{"reasoning_effort":n}})),
+            ("/v1/responses", json!({"input":"Hello","reasoning":{"effort":n}})),
+        ] {
+            let (status, text) = post(&base, path, body).await;
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("1..=100"), "{text}");
+        }
+    }
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let (status, text) = post(&base, path, json!({"thinking_token_budget":-1})).await;
+        assert_eq!(status, 400);
+        assert!(text.contains("thinking_token_budget"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_echoes_numeric_effort() {
+    let base = start(MockMode::Scripted, 0).await;
+    let (status, text) = post(&base, "/v1/responses", json!({"input":"Hello","reasoning":{"effort":"25"},"stream":true})).await;
+    assert_eq!(status, 200, "{text}");
+    let events = sse(&text);
+    let snapshots: Vec<_> = events.iter().filter_map(|(_, v)| v.get("response")).collect();
+    assert!(snapshots.len() >= 2);
+    for response in snapshots {
+        assert_eq!(response["reasoning"]["effort"], 25);
+    }
+}
