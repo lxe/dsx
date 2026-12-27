@@ -14,7 +14,7 @@ use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ROUTE: usize = 0;
 pub const CPU: usize = 64;
@@ -123,17 +123,77 @@ pub struct PrefillJob {
     pub out: Vec<f32>,
 }
 
+/// DSX_HANDOFF_IDLE_MS=0 keeps the original always-spin behavior.
+fn handoff_idle(raw: Option<&str>) -> Duration {
+    Duration::from_millis(raw.and_then(|v| v.trim().parse().ok()).unwrap_or(100))
+}
+
 /// The worker takes a submitted job between decode handoffs (prefill has none): state 0 idle, 1 submitted, 2 done.
 #[derive(Default)]
 pub struct PrefillChan {
     pub state: AtomicU32,
     pub job: std::sync::Mutex<PrefillJob>,
+    worker: std::sync::OnceLock<std::thread::Thread>,
+    parked: AtomicBool,
 }
 
 impl PrefillChan {
     pub fn submit(&self, job: PrefillJob) {
         *self.job.lock().unwrap() = job;
         self.state.store(1, Ordering::Release);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if self.parked.swap(false, Ordering::AcqRel) {
+            if let Some(thread) = self.worker.get() {
+                thread.unpark();
+            }
+        }
+    }
+
+    // Announce parking before rechecking the flags. The paired swaps in wake and here
+    // ensure a racing submit/stop is either visible on recheck or leaves an unpark token.
+    #[cold]
+    fn park(&self, route: &AtomicU32, seq: u32, stop: &AtomicBool) {
+        self.parked.swap(true, Ordering::AcqRel);
+        while self.parked.load(Ordering::Acquire)
+            && route.load(Ordering::Acquire) < seq
+            && !stop.load(Ordering::Relaxed)
+            && self.state.load(Ordering::Acquire) != 1
+        {
+            // GPU stores cannot unpark us. A bare timeout must not restart the spin window.
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        self.parked.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn wait_for_route(
+        &self, route: &AtomicU32, seq: u32, stop: &AtomicBool, idle: Duration,
+        mut last_work: Instant, mut prefill: impl FnMut(&mut PrefillJob),
+    ) -> bool {
+        let mut spins = 0u32;
+        while route.load(Ordering::Acquire) < seq {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if self.state.load(Ordering::Acquire) == 1 {
+                let mut job = std::mem::take(&mut *self.job.lock().unwrap());
+                prefill(&mut job);
+                *self.job.lock().unwrap() = job;
+                self.state.store(2, Ordering::Release);
+                last_work = Instant::now();
+            }
+            std::hint::spin_loop();
+            // Sample the clock at the same cadence as cpu::pool.
+            spins = spins.wrapping_add(1);
+            if spins % 1024 == 0 && !idle.is_zero() && last_work.elapsed() >= idle {
+                self.park(route, seq, stop);
+                last_work = Instant::now();
+            }
+        }
+        true
     }
     /// wait for the submitted job and take it back (with its out)
     pub fn wait(&self) -> PrefillJob {
@@ -178,6 +238,13 @@ pub fn wall_ns() -> u64 {
 }
 
 impl CpuWorker {
+    /// Start polling ahead of the first GPU publish after idle.
+    pub(crate) fn wake(&self) {
+        if self.pre.parked.load(Ordering::Acquire) {
+            self.pre.wake();
+        }
+    }
+
     /// `on_cpu[l][e]`: the CPU computes expert e of layer l (not resident on a GPU).
     /// `visits`: the layer of each handoff in a token (the layers in order, or the loop adapter's walk, which visits
     /// the core layers once per pass)
@@ -221,17 +288,15 @@ impl CpuWorker {
                 let mut route_log = std::env::var("DSX_LOG_ROUTES").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
                 // automatic tiering: usage counts, served-from tier, SSD-buffer copies (tier.rs)
                 let tier = crate::tier::for_worker(nl, ne);
+                let idle = handoff_idle(std::env::var("DSX_HANDOFF_IDLE_MS").ok().as_deref());
                 loop {
                     seq += 1;
                     let vi = (seq as usize - 1) % nv;
                     let l = visits[vi];
-                    while xch.flag(ROUTE).load(Ordering::Acquire) < seq {
-                        if st.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if pc.state.load(Ordering::Acquire) == 1 {
-                            // a prefill layer's CPU experts (no decode handoff is pending during prefill)
-                            let mut job = std::mem::take(&mut *pc.job.lock().unwrap());
+                    // t_done is the previous decode completion, including deferred experts.
+                    if !pc.wait_for_route(
+                        xch.flag(ROUTE), seq, &st, idle, t_done,
+                        |job| {
                             let ws = |l: usize, ids: &[usize]| -> Vec<ExpertW> {
                                 ids.iter()
                                     .map(|&e| {
@@ -278,10 +343,9 @@ impl CpuWorker {
                                 let maxw = job.windows.iter().map(|w| w.2.len()).max().unwrap_or(0);
                                 eprintln!("pre-cpu check layer {}: n {}, {} windows, {nexp} expert-windows (max {maxw}), windows vs single tokens rel {:.2e}", job.layer, job.n, job.windows.len(), (num / den.max(1e-30)).sqrt());
                             }
-                            *pc.job.lock().unwrap() = job;
-                            pc.state.store(2, Ordering::Release);
-                        }
-                        std::hint::spin_loop();
+                        },
+                    ) {
+                        return;
                     }
                     let t0 = std::time::Instant::now();
                     let gp = unsafe { std::ptr::read_volatile(xch.at::<u64>(ROUTE + 8)) };
@@ -405,6 +469,7 @@ impl CpuWorker {
                 }
             })
             .expect("spawn cpu-experts");
+        pre.worker.set(handle.thread().clone()).unwrap();
         CpuWorker { pre, stop, handle: Some(handle), busy_ns, split_ns, leg1_ns, on_cpu, score, picks }
     }
 }
@@ -413,7 +478,96 @@ impl Drop for CpuWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
+            self.pre.wake();
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_setting() {
+        for raw in [None, Some(""), Some("-1"), Some("abc"), Some("18446744073709551616")] {
+            assert_eq!(handoff_idle(raw), Duration::from_millis(100));
+        }
+        assert_eq!(handoff_idle(Some("0")), Duration::ZERO);
+        assert_eq!(handoff_idle(Some(" 7 ")), Duration::from_millis(7));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_cpu_and_wakes() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        fn wait_until(ready: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(1), "coordinator stalled");
+                thread::yield_now();
+            }
+        }
+
+        // Exercise the production wait loop and Drop with a host atomic in place of mapped ROUTE.
+        let route = Arc::new(AtomicU32::new(0));
+        let pre = Arc::new(PrefillChan::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, pc, st) = (route.clone(), pre.clone(), stop.clone());
+        let (tx, rx) = mpsc::channel();
+        let (path_tx, path_rx) = mpsc::channel();
+        let idle = Duration::from_millis(10);
+        let handle = thread::Builder::new().name("cpu-experts".into()).spawn(move || {
+            let path = std::fs::read_link("/proc/thread-self").unwrap();
+            path_tx.send(std::path::Path::new("/proc").join(path).join("schedstat")).unwrap();
+            let mut seq = 1;
+            while pc.wait_for_route(&flag, seq, &st, idle, Instant::now(), |job| job.out.push(42.0)) {
+                tx.send(Instant::now()).unwrap();
+                seq += 1;
+            }
+            tx.send(Instant::now()).unwrap();
+        }).unwrap();
+        pre.worker.set(handle.thread().clone()).unwrap();
+        let worker = CpuWorker {
+            pre: pre.clone(), stop, handle: Some(handle),
+            busy_ns: Default::default(), split_ns: Default::default(), leg1_ns: Default::default(),
+            on_cpu: Default::default(), score: Default::default(), picks: Default::default(),
+        };
+        let schedstat = path_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let cpu = || {
+            let stats = std::fs::read_to_string(&schedstat).unwrap();
+            Duration::from_nanos(stats.split_whitespace().next().unwrap().parse().unwrap())
+        };
+        let parked = || pre.parked.load(Ordering::Acquire);
+        wait_until(parked);
+        let before = cpu();
+        thread::sleep(Duration::from_millis(200));
+        let used = cpu() - before;
+        assert!(used < Duration::from_millis(20), "idle CPU {used:?}");
+        assert!(parked());
+
+        let start = Instant::now();
+        route.store(1, Ordering::Release); // no host wake
+        let route_delay = rx.recv_timeout(Duration::from_millis(20)).unwrap() - start;
+        wait_until(parked);
+        let start = Instant::now();
+        pre.submit(PrefillJob::default());
+        wait_until(|| pre.state.load(Ordering::Acquire) == 2);
+        let pre_delay = start.elapsed();
+        assert_eq!(pre.wait().out, [42.0]);
+        assert!(pre_delay < Duration::from_millis(20));
+        wait_until(parked);
+        let (joined, done) = mpsc::channel();
+        thread::spawn(move || {
+            let start = Instant::now();
+            drop(worker);
+            joined.send(start).unwrap();
+        });
+        let start = done.recv_timeout(Duration::from_secs(1)).expect("Drop failed to join");
+        let stop_delay = rx.recv_timeout(Duration::from_millis(20)).unwrap() - start;
+        assert!(stop_delay < Duration::from_millis(20));
+        eprintln!("200ms idle CPU {used:?}, ROUTE {route_delay:?}, prefill {pre_delay:?}, stop {stop_delay:?}");
     }
 }
