@@ -2413,6 +2413,9 @@ impl<'m> GpuModel<'m> {
 
     /// Enqueue one token through the head; `step` downloads the logits.
     fn step_inner(&mut self, token: u32) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            worker.wake();
+        }
         let t_enq = std::time::Instant::now();
         let m = self.m;
         let c = &m.cfg;

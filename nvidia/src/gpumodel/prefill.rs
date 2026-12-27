@@ -594,6 +594,9 @@ impl GpuModel<'_> {
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
+        if let Some(worker) = &self.worker {
+            worker.wake();
+        }
         self.verify_t = tokens.len();
         self.enqueue_aux(tokens.len())?;
         self.g.bind();
